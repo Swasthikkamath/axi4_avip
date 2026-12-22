@@ -44,6 +44,7 @@ endfunction : new
 //data          - bit [DATA_WIDTH-1:0]
 //--------------------------------------------------------------------------------------------
 function void axi4_slave_memory::mem_write(input bit [ADDRESS_WIDTH-1 :0]slave_address, bit [DATA_WIDTH-1:0]data);
+  $display("hey write to address %d",slave_address);
   slave_memory[slave_address] = data;
 endfunction : mem_write
 
@@ -55,6 +56,7 @@ endfunction : mem_write
 //data          - bit [DATA_WIDTH-1:0]
 //--------------------------------------------------------------------------------------------
 function void axi4_slave_memory::mem_read(input bit [ADDRESS_WIDTH-1 :0]slave_address, output bit [DATA_WIDTH-1:0]data);
+   $display("hey read to address %d",slave_address);
    data = slave_memory[slave_address];
 endfunction : mem_read
 

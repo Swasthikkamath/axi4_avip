@@ -455,9 +455,9 @@
             for(int k=0,j=0; k< ((2**(axi_master_address_tx.arsize))- (alignAmount));k++) begin     
               if(!(tempAddress inside{[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]})) begin
                 `uvm_info("SCOREBOARD","ADDRESS OUTSIDE SLAVE ADDRESS RANGE",UVM_HIGH) 
-              end 
+              end
+              j = tempAddress % (DATA_WIDTH/8);
               if(referenceData.exists(tempAddress) ==1) begin
-                j = tempAddress % (DATA_WIDTH/8);
                 if(referenceData[tempAddress] != t1.rdata[0][8*j +:8])begin 
                   `uvm_error("READ CHECK FAIL",$sformatf("THE BYTE DOESNT MATCH IN THE POSITION %0d when reference byte is %0d and actual one is %0d",j,referenceData[tempAddress],t1.rdata[0][8*j+7-:8]))
                   byte_data_cmp_failed_rdata_count++;
@@ -472,7 +472,7 @@
               end 
               else begin 
                 if( t1.rdata[0][8*j +:8] != 0)begin
-                  `uvm_error("READ CHECK FAIL",$sformatf("NON EXISTANT LOCATION THE BYTE DOESNT MATCH IN THE POSITION %d when reference byte is %d and actual one is %d",j,0,t1.rdata[0][8*j+7-:8]))
+                  `uvm_error("READ CHECK FAIL",$sformatf("NON EXISTANT LOCATION THE BYTE DOESNT MATCH IN THE POSITION %d when reference byte is %d and actual one is %d address is %d",j,0,t1.rdata[0][8*j+7-:8],tempAddress))
                   byte_data_cmp_failed_rdata_count++;
                   read_txn_failed = 1;
 
@@ -499,8 +499,8 @@
               if(!(tempAddress inside{[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]})) begin
                 `uvm_info("SCOREBOARD","ADDRESS OUTSIDE SLAVE ADDRESS RANGE",UVM_HIGH) 
               end 
+              j = tempAddress % (DATA_WIDTH/8);
               if(referenceData.exists(tempAddress) ==1) begin
-                j = tempAddress % (DATA_WIDTH/8);
 
                 if(referenceData[tempAddress] != t1.rdata[0][8*j +:8])begin 
                   `uvm_error("READ CHECK FAIL",$sformatf("THE BYTE DOESNT MATCH IN THE POSITION %0d when reference byte is %0d and actual one is %0d",j,referenceData[tempAddress],t1.rdata[0][8*j +:8]))
@@ -622,7 +622,7 @@
                   byte_data_cmp_verified_wdata_count++;
                 end
                 if(masterArrayDataQueue[index][i].strobe[k]==1)begin
-                  `uvm_info(get_type_name(),$sformatf("Data pushed into reference FIFO = %h",masterArrayDataQueue[index][i].data[8*k +:8]),UVM_HIGH)
+                  `uvm_info(get_type_name(),$sformatf("Data pushed into reference FIFO = %h",masterArrayDataQueue[index][i].data[8*k +:8]),UVM_NONE)
                   if(referenceFifo.used()==FIFO_SIZE) begin 
                     temp.bresp=WRITE_SLVERR;
                   end 
@@ -645,7 +645,7 @@
                   write_txn_failed = 1; 
                 end
                 else begin 
-                  `uvm_info("WRITE CHECK PASS",$sformatf("THE BYTE MATCHES IN POSITION %0d reference data is %0h",j,masterArrayDataQueue[index][i].data[8*j +: 8]),UVM_NONE);
+                  `uvm_info("WRITE CHECK PASS",$sformatf("THE BYTE MATCHES IN POSITION %0d reference data is %0h address is %d",j,masterArrayDataQueue[index][i].data[8*j +: 8],tempAddress),UVM_NONE);
 
                   byte_data_cmp_verified_wdata_count++;
                 end 
@@ -671,7 +671,8 @@
                   `uvm_info("WRITE CHECK PASS",$sformatf("THE BYTE MATCHES IN POSITION %0d reference data is %0h",j,masterArrayDataQueue[index][i].data[8*j +: 8]),UVM_NONE);
                   byte_data_cmp_verified_wdata_count++;
                 end 
-                if(masterArrayDataQueue[index][i].strobe[j]==1)      begin                                             referenceData[tempAddress]=(masterArrayDataQueue[index][i].data[8*j +:8]);
+                if(masterArrayDataQueue[index][i].strobe[j]==1)      begin                                             
+                  referenceData[tempAddress]=(masterArrayDataQueue[index][i].data[8*j +:8]);
                 end  
                 tempAddress++;
 

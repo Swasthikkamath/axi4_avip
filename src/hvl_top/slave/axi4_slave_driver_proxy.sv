@@ -579,10 +579,11 @@
           `uvm_info("DEBUG_MEMORY_WRITE", $sformatf("task_memory_write inside for loop wstrb = %0h,k=%0d",struct_write_packet.wstrb[strb],k), UVM_HIGH);
           k = addr % (DATA_WIDTH/8);
           if(struct_write_packet.wstrb[j][k] == 1) begin
-            `uvm_info(get_type_name(),$sformatf("THE BYTE WRITTEN TO THE MEMORY IS %h AND THE ADDRESS IS %0d",struct_write_packet.wdata[j][8*k+7 -: 8],addr),UVM_HIGH)
+            `uvm_info(get_type_name(),$sformatf("THE BYTE WRITTEN TO THE MEMORY IS %h AND THE ADDRESS IS %0d",struct_write_packet.wdata[j][8*k+7 -: 8],addr),UVM_NONE)
             axi4_slave_mem_h.mem_write(addr,struct_write_packet.wdata[j][8*k +: 8]);
           end
           addr++;
+          $display("write to address is %d start address is %d len is %d",addr,struct_write_packet.awaddr,struct_write_packet.awlen);
         end
       end
     end
@@ -678,19 +679,20 @@
 
             axi4_slave_mem_h.mem_read(addr,struct_read_packet.rdata[0][8*k +: 8]);
             addr++;
-            `uvm_info(get_type_name(),$sformatf("SLAVE WRAP READ THE DATA EXISTS READ FROM %0d AND READ DATA IS %0d",addr,struct_read_packet.rdata[0][8*k+7 -: 8]),UVM_HIGH)
+            `uvm_info(get_type_name(),$sformatf("SLAVE WRAP READ THE DATA EXISTS READ FROM %0d AND READ DATA IS %0d",addr,struct_read_packet.rdata[0][8*k+7 -: 8]),UVM_NONE)
 
           end 
           else begin 
            // struct_read_packet.rresp[0] = READ_SLVERR; //no need send out
      // error when reading from non written address
-            `uvm_info(get_type_name(),$sformatf("SLAVE WRAP READ THE DATA DOESNT EXIST READ FROM %0d",addr),UVM_HIGH)
+            `uvm_info(get_type_name(),$sformatf("SLAVE INCR READ THE DATA DOESNT EXIST READ FROM %0d",addr),UVM_NONE)
             struct_read_packet.rdata[0][8*k +:8] = '0;
             addr++;
           end 
         end
         if(j == read_pkt.arlen)
           struct_read_packet.rlast=1;
+        $display("raddr being sent is %d %d len is %d rlast is %d data is %b",struct_read_packet.araddr,addr,struct_read_packet.arlen,struct_read_packet.rlast,struct_read_packet.rdata[0][8*k +:8]);
         axi4_slave_drv_bfm_h.axi4_read_data_phase(struct_read_packet);
       end
     end

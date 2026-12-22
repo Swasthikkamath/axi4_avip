@@ -51,7 +51,7 @@ module hdl_top;
                .aresetn(aresetn));
 
 
- axi_ram #(
+/* axi_ram #(
     .DATA_WIDTH (DATA_WIDTH),
     .ADDR_WIDTH (ADDRESS_WIDTH),
     .ID_WIDTH   (4)
@@ -105,7 +105,7 @@ module hdl_top;
     .s_axi_rvalid   (intf.rvalid),
     .s_axi_rready   (intf.rready)
 );  
-
+*/
   // AXI4  No of Master and Slaves Agent Instantiation
   //-------------------------------------------------------
   genvar i;
