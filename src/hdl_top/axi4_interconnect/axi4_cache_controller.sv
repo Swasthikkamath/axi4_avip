@@ -348,6 +348,17 @@ module axi_cache_controller #(
   logic [EXT_ID_WIDTH-1:0] w_locked_id [NO_OF_SLAVES];  // one id per slave port
   logic [ADDRESS_WIDTH-1:0] wr_latched_addr [NO_OF_SLAVES];
   logic w_locked_was_hit [NO_OF_SLAVES];
+  // Write hit in progress : attributes captured at the AW handshake, because the
+  // decoder drives cache_awaddr back to 0 in the next cycle
+  logic [$clog2(ASSOCIATIVITY)-1:0] wr_latched_way [NO_OF_SLAVES];
+  logic wr_hit_active    [NO_OF_SLAVES];   // data or response phase of a write hit
+  logic wr_hit_resp_pend [NO_OF_SLAVES];   // last beat written, response not yet accepted
+  logic rd_wr_conflict   [NO_OF_SLAVES];   // read to the line a write hit is updating
+
+  always_comb begin
+    for (int m = 0; m < NO_OF_SLAVES; m++)
+      wr_hit_active[m] = w_locked[m] && w_locked_was_hit[m];
+  end
   
   logic                        wr_data_valid_g [NO_OF_SLAVES];
   logic                        wr_data_last_g  [NO_OF_SLAVES];
@@ -436,19 +447,22 @@ endfunction
         rd_cache_hit[gm]  = 1'b0;
         rd_cache_miss[gm] = 1'b0;
         rd_hit_way[gm]    = '0;
+        rd_wr_conflict[gm] = 1'b0;
         if (cache_arvalid[gm] || r_locked) begin    //added r_locked
           for (int w = 0; w < ASSOCIATIVITY; w++) begin
             if (valid_array[rd_index[gm]][w] &&
                 tag_array[rd_index[gm]][w] == rd_tag[gm] &&
                 !line_under_refill(rd_index[gm], rd_tag[gm])) begin
-              if (!(w_locked[gm] && wr_cache_hit[gm] && wr_index[gm] == rd_index[gm] && wr_hit_way[gm] == w[$clog2(ASSOCIATIVITY)-1:0])) begin
+              if (!(wr_hit_active[gm] && get_index(wr_latched_addr[gm]) == rd_index[gm] && wr_latched_way[gm] == w[$clog2(ASSOCIATIVITY)-1:0])) begin
                 rd_cache_hit[gm] = 1'b1;
                 rd_hit_way[gm]   = w[$clog2(ASSOCIATIVITY)-1:0];
               end
+              else
+                rd_wr_conflict[gm] = 1'b1;
               break;
             end
           end
-          rd_cache_miss[gm] = ~rd_cache_hit[gm];
+          rd_cache_miss[gm] = ~rd_cache_hit[gm] && !rd_wr_conflict[gm];
           $display("CACHE_DEBUG [%0t] slave=%0d arvalid=%0b set_index=%0d tag=%0h -> HIT=%0b MISS=%0b WAY=%0d",$time, gm,cache_arvalid[gm],rd_index[gm], rd_tag[gm],rd_cache_hit[gm], rd_cache_miss[gm], rd_hit_way[gm]);
         end
       end
@@ -466,10 +480,15 @@ endfunction
         wr_cache_miss[gm] = 1'b0;
         wr_hit_way[gm]    = '0;
 
-        // Use latched address during data phase, live address during AW phase
-        eff_addr = (w_locked[gm] && w_locked_was_hit[gm]) ? wr_latched_addr[gm]: wr_req_addr[gm];  // miss or new AW: use live addr
-        
-        if ((wr_req_valid[gm] || w_locked[gm]) && !wb_active && !line_under_refill(get_index(eff_addr), get_tag(eff_addr))) begin   //  added || w_locked 
+        eff_addr = wr_req_addr[gm];
+
+        // Data and response phase of a write hit : the lookup was done at the AW
+        // handshake, so use its latched result until the response is accepted
+        if (wr_hit_active[gm]) begin
+          wr_cache_hit[gm] = 1'b1;
+          wr_hit_way[gm]   = wr_latched_way[gm];
+        end
+        else if ((wr_req_valid[gm] || w_locked[gm]) && !wb_active && !line_under_refill(get_index(eff_addr), get_tag(eff_addr))) begin   //  added || w_locked 
           for (int w = 0; w < ASSOCIATIVITY; w++) begin   //added line_under_refill
             if (valid_array[get_index(eff_addr)][w] &&
                 tag_array[get_index(eff_addr)][w] == get_tag(eff_addr)) begin
@@ -497,7 +516,7 @@ endfunction
         $display("%0t: Sending cache_arready = 1 because rd_cache_hit[%0d] = %b",$time, m, rd_cache_hit[m]);
       end else begin
         bit conflict;
-        conflict = 1'b0;
+        conflict = rd_wr_conflict[m];
         for (int i = 0; i < NUM_MSHR; i++) begin
           if (mshr[i].valid &&
               mshr[i].index == rd_index[m] &&
@@ -546,7 +565,7 @@ endfunction
 
   always_comb begin
   for (int m = 0; m < NO_OF_SLAVES; m++)
-    cache_wready[m] = w_locked[m];
+    cache_wready[m] = w_locked[m] && !wr_hit_resp_pend[m];
   end
 
   // =========================================================================
@@ -576,8 +595,10 @@ end
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
       w_locked[m]    <= 1'b0;
       w_locked_id[m] <= '0;
-      wr_latched_addr[m]   <= cache_awaddr[m];
-      w_locked_was_hit[m]  <= wr_cache_hit[m];  // ← was it a hit or miss?
+      wr_latched_addr[m]   <= '0;
+      wr_latched_way[m]    <= '0;
+      w_locked_was_hit[m]  <= 1'b0;
+      wr_hit_resp_pend[m]  <= 1'b0;
     end
   end else begin
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
@@ -585,12 +606,20 @@ end
       if (!w_locked[m] && wr_req_valid[m] && wr_req_ready[m]) begin    //only for starting first transaction on that slave port.
         w_locked[m]    <= 1'b1;
         w_locked_id[m] <= cache_awid[m];
+        wr_latched_addr[m]  <= cache_awaddr[m];
+        wr_latched_way[m]   <= wr_hit_way[m];
+        w_locked_was_hit[m] <= wr_cache_hit[m];  // ← was it a hit or miss?
         $display("(Non blocking) w_locked=1 id=%0h",cache_awid[m]);
       end
+      // Write hit : last beat taken, hold the response until bready
+      if (wr_hit_active[m] && wr_data_valid_g[m] && wr_data_last_g[m] && cache_wready[m])
+        wr_hit_resp_pend[m] <= 1'b1;
       // Release when transaction completes on this slave port
-      if (w_locked[m] && wr_complete[m]) begin
+      if (w_locked[m] && (wr_complete[m] || (wr_hit_resp_pend[m] && cache_bready[m]))) begin
         w_locked[m]    <= 1'b0;
         w_locked_id[m] <= '0;
+        w_locked_was_hit[m] <= 1'b0;
+        wr_hit_resp_pend[m] <= 1'b0;
         $display("(Non blocking) w_locked=0 id=0");
         for (int i = 0; i < NUM_MSHR; i++) begin     //Immediately check for any pending write MSHR on same slave port
           if (mshr[i].valid && mshr[i].is_write && int'(mshr[i].master) == m && !mshr[i].wlast_seen && mshr[i].axi_id != w_locked_id[m]) begin
@@ -695,11 +724,11 @@ end
         end
       end
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
-        if (wr_cache_hit[m] && wr_data_last_g[m] && w_locked[m]) begin
+        if (wr_hit_active[m] && wr_data_valid_g[m] && wr_data_last_g[m] && cache_wready[m]) begin
           for (int w = 0; w < ASSOCIATIVITY; w++)
-            if (lru_counter[wr_index[m]][w] < 8'hFF)
-              lru_counter[wr_index[m]][w] <= lru_counter[wr_index[m]][w] + 1;
-          lru_counter[wr_index[m]][wr_hit_way[m]] <= 8'h00;
+            if (lru_counter[get_index(wr_latched_addr[m])][w] < 8'hFF)
+              lru_counter[get_index(wr_latched_addr[m])][w] <= lru_counter[get_index(wr_latched_addr[m])][w] + 1;
+          lru_counter[get_index(wr_latched_addr[m])][wr_latched_way[m]] <= 8'h00;
         end
       end
     end
@@ -1153,17 +1182,17 @@ end
 
       // F-2: Write-hit byte update
      for (int m = 0; m < NO_OF_SLAVES; m++) begin
-         if (wr_cache_hit[m] && wr_data_valid_g[m] && w_locked[m]) begin
+         if (wr_hit_active[m] && wr_data_valid_g[m] && cache_wready[m]) begin
            $display("[%0t] inside write hit byte update slave_port=%0d w_locked=%0b w_locked_id=%0h",$time, m, w_locked[m], w_locked_id[m]);
           for (int b = 0; b < (DATA_WIDTH/8); b++) begin
             if (wr_strb_g[m][b]) begin
-              data_array[wr_index[m]][wr_hit_way[m]][wr_hit_beat[m]][8*b +: 8] <=  wr_data_g[m][8*b +: 8];
+              data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][wr_hit_beat[m]][8*b +: 8] <=  wr_data_g[m][8*b +: 8];
             end
             if ((b % 4 == 3)) begin
-              $display("WRITE HIT WORD WRITE (bytes %0d-%0d): old=%0h new=%0h",b-3, b,data_array[wr_index[m]][wr_hit_way[m]][wr_hit_beat[m]][32*(b/4) +: 32],wr_data_g[m][32*(b/4) +: 32]);
+              $display("WRITE HIT WORD WRITE (bytes %0d-%0d): old=%0h new=%0h",b-3, b,data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][wr_hit_beat[m]][32*(b/4) +: 32],wr_data_g[m][32*(b/4) +: 32]);
             end
         end
-          dirty_array[wr_index[m]][wr_hit_way[m]] <= 1'b1;
+          dirty_array[get_index(wr_latched_addr[m])][wr_latched_way[m]] <= 1'b1;
       end
     end
 
@@ -1406,28 +1435,17 @@ end
         $display("%0t inisde WRITE RESPONSE GENERATION  : if (mshr[i].valid && mshr[i].done && mshr[i].is_write) making wr_complete[m] = 1'b1;);  master = %d ",$time,m);
   end
 end
+    // Write hit : response held from the cycle after wlast until bready.
+    // w_locked is released in BLOCK A on the B handshake.
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
-      bit has_mshr;
-      has_mshr = 1'b0;
-      for (int i = 0; i < NUM_MSHR; i++) begin
-        if (mshr[i].valid && int'(mshr[i].master) == m && mshr[i].axi_id == w_locked_id[m])begin   //added w_locked_id here
-          has_mshr = 1'b1;
-        end
-        $display("[DEBUG-BGEN] time=%0t m=%0d has_mshr=%b wr_cache_hit=%b wr_data_last_g=%b w_locked=%b w_locked_id=%0h",$time, m, has_mshr, wr_cache_hit[m], wr_data_last_g[m], w_locked[m], w_locked_id[m]);    
-      end
-//       $display("has_mshr = %0d  wr_cache_hit[m] = %0d ",has_mshr,wr_cache_hit[m]);
-      if (!has_mshr &&
-          wr_cache_hit[m] &&
-          wr_data_last_g[m] && w_locked[m]) begin
-        wr_complete[m]   = 1'b1;
+      if (wr_hit_resp_pend[m]) begin
         wr_resp_valid[m] = 1'b1;
         wr_resp[m]       = 2'b00;
         wr_resp_id[m]    = wr_hit_id[m];
-        $display("inside !has_mshr");
-        $display("%0t inside WRITE RESPONSE GENERATION: hit path !has_mshr && wr_cache_hit[m] && wr_data_last_g[m] && w_locked[m] master=%0d", $time, m);
+        $display("%0t inside WRITE RESPONSE GENERATION: hit path wr_hit_resp_pend slave_port=%0d id=0x%0h", $time, m, wr_hit_id[m]);
+      end
     end
   end
-end
 
   always_comb begin
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
