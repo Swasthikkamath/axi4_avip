@@ -180,6 +180,10 @@ package axi4_globals_pkg;
     WRITE_MODIFIABLE,
     WRITE_OTHER_ALLOCATE,
     WRITE_ALLOCATE
+`ifdef AXI_MODE_b2b
+    // The only attribute value the fabric cache is driven with, 4'b1111
+    ,WRITE_BACK_ALLOCATE = 4'b1111
+`endif
   } awcache_e;
 
   //Enum: arcache_e
@@ -189,6 +193,10 @@ package axi4_globals_pkg;
     READ_MODIFIABLE,
     READ_OTHER_ALLOCATE,
     READ_ALLOCATE
+`ifdef AXI_MODE_b2b
+    // The only attribute value the fabric cache is driven with, 4'b1111
+    ,READ_BACK_ALLOCATE = 4'b1111
+`endif
   } arcache_e;
 
   //Enum: endian_e

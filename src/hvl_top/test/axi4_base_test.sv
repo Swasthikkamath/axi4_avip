@@ -56,6 +56,10 @@ function void axi4_base_test::build_phase(uvm_phase phase);
   super.build_phase(phase);
   `uvm_info(get_type_name(), $sformatf("Building environment | masters=%0d slaves=%0d",
             NO_OF_MASTERS, NO_OF_SLAVES), UVM_LOW)
+`ifdef AXI_MODE_b2b
+  // Drive only what the fabric supports
+  axi4_master_tx::type_id::set_type_override(axi4_fabric_master_tx::get_type());
+`endif
   // Setup the environment cfg
   setup_axi4_env_cfg();
   // Create the environment

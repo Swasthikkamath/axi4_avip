@@ -21,6 +21,9 @@ package axi4_master_pkg;
   //-------------------------------------------------------
   `include "axi4_master_agent_config.sv"
   `include "axi4_master_tx.sv"
+`ifdef AXI_MODE_b2b
+  `include "axi4_fabric_master_tx.sv"
+`endif
   `include "axi4_master_seq_item_converter.sv"
   `include "axi4_master_cfg_converter.sv"
   `include "axi4_master_write_sequencer.sv"
