@@ -154,7 +154,10 @@ task axi4_master_monitor_proxy::axi4_write_address();
     axi4_master_cfg_converter::from_class(axi4_master_agent_cfg_h, struct_cfg);
     axi4_master_mon_bfm_h.axi4_write_address_sampling(struct_write_packet,struct_cfg);
     axi4_master_seq_item_converter::to_write_class(struct_write_packet,req_wr);
-    
+`ifdef AXI_MODE_b2b
+    // Kept for axi4_write_data, which adds the address fields to every beat
+    axi4_master_write_address_fifo_h.write(req_wr);
+`endif
 
     // Clone and publish the cloned item to the subscribers
     $cast(req_wr_clone_packet,req_wr.clone());
@@ -169,6 +172,36 @@ endtask
 //  Gets the struct packet samples the data, convert it to req and drives to analysis port
 //--------------------------------------------------------------------------------------------
 
+`ifdef AXI_MODE_b2b
+// The fabric scoreboard matches a data beat to its transaction by awid, so every beat is
+// published with the address fields of its write. The fabric accepts write data only after
+// the address handshake, so the address is always in the fifo before the first beat.
+task axi4_master_monitor_proxy::axi4_write_data();
+  forever begin
+    axi4_write_transfer_char_s struct_write_packet;
+    axi4_transfer_cfg_s        struct_cfg;
+    axi4_master_tx             req_wr_clone_packet;
+    axi4_master_tx             local_write_addr_packet;
+    axi4_master_tx             req_wr;
+
+    axi4_master_cfg_converter::from_class(axi4_master_agent_cfg_h, struct_cfg);
+
+    //Getting the write address packet once per transaction
+    axi4_master_write_address_fifo_h.get(local_write_addr_packet);
+
+    repeat(local_write_addr_packet.awlen + 1) begin
+      axi4_master_mon_bfm_h.axi4_write_data_sampling(struct_write_packet,struct_cfg);
+      //Combining write address and write data packets
+      axi4_master_seq_item_converter::to_write_addr_data_class(local_write_addr_packet,struct_write_packet,req_wr);
+
+      // Clone and publish the cloned item to the subscribers
+      $cast(req_wr_clone_packet,req_wr.clone());
+      `uvm_info(get_type_name(),$sformatf("Packet received from axi4_write_data clone packet is \n %s",req_wr_clone_packet.sprint()),UVM_HIGH) 
+      axi4_master_write_data_analysis_port.write(req_wr_clone_packet);
+    end
+  end
+endtask
+`else
 task axi4_master_monitor_proxy::axi4_write_data();
   forever begin
     axi4_write_transfer_char_s struct_write_packet;
@@ -196,6 +229,7 @@ task axi4_master_monitor_proxy::axi4_write_data();
     axi4_master_write_data_analysis_port.write(req_wr_clone_packet);
   end
 endtask
+`endif
 
 //--------------------------------------------------------------------------------------------
 // Task: axi4_write_response

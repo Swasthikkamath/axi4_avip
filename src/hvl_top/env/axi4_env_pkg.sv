@@ -19,7 +19,12 @@ package axi4_env_pkg;
   //Include all other files
   `include "axi4_env_config.sv"
   `include "axi4_virtual_sequencer.sv"
+`ifdef AXI_MODE_b2b
+  // Declares the same class name, axi4_scoreboard
+  `include "axi4_fabric_scoreboard.sv"
+`else
   `include "axi4_scoreboard.sv"
+`endif
   `include "axi4_env.sv"
 
 endpackage : axi4_env_pkg

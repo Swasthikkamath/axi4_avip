@@ -97,8 +97,13 @@ endfunction: setup_axi4_env_cfg
 // and store the handle into the config_db
 //--------------------------------------------------------------------------------------------
 function void axi4_base_test::setup_axi4_master_agent_cfg();
-  bit [63:0]local_min_address;
-  bit [63:0]local_max_address;
+  // Distance between the start addresses of two slaves
+`ifdef AXI_MODE_b2b
+  // The fabric decodes slave s as [s*4096 : s*4096+4095], without a gap
+  int slave_stride = 2**SLAVE_MEMORY_SIZE;
+`else
+  int slave_stride = 2**SLAVE_MEMORY_SIZE + SLAVE_MEMORY_GAP - 1;
+`endif
   axi4_env_cfg_h.axi4_master_agent_cfg_h = new[axi4_env_cfg_h.no_of_masters];
   foreach(axi4_env_cfg_h.axi4_master_agent_cfg_h[i])begin
     axi4_env_cfg_h.axi4_master_agent_cfg_h[i] =
@@ -110,21 +115,12 @@ function void axi4_base_test::setup_axi4_master_agent_cfg();
       axi4_env_cfg_h.axi4_master_agent_cfg_h[i].is_active = uvm_active_passive_enum'(UVM_PASSIVE);
     end
     axi4_env_cfg_h.axi4_master_agent_cfg_h[i].has_coverage = 1;
-  end
+    axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_id = i;
 
-  for(int i =0; i<NO_OF_SLAVES; i++) begin
-    if(i == 0) begin  
-      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range(i,0);
-      local_min_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range_array[i];
-      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range(i,2**(SLAVE_MEMORY_SIZE)-1 );
-      local_max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range_array[i];
-    end
-    else begin
-      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range(i,local_max_address + SLAVE_MEMORY_GAP);
-      local_min_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range_array[i];
-      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range(i,local_max_address+ 2**(SLAVE_MEMORY_SIZE)-1 + 
-                                                                      SLAVE_MEMORY_GAP);
-      local_max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range_array[i];
+    // Every master can reach every slave
+    for(int s=0; s<NO_OF_SLAVES; s++) begin
+      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range(s,s*slave_stride);
+      axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range(s,s*slave_stride + 2**SLAVE_MEMORY_SIZE - 1);
     end
   end
 endfunction: setup_axi4_master_agent_cfg
@@ -150,9 +146,9 @@ function void axi4_base_test::setup_axi4_slave_agent_cfg();
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i] =
     axi4_slave_agent_config::type_id::create($sformatf("axi4_slave_agent_cfg_h[%0d]",i));
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].slave_id = i;
-    axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].min_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].
+    axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].min_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[0].
                                                            master_min_addr_range_array[i];
-    axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].
+    axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[0].
                                                            master_max_addr_range_array[i];
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].maximum_transactions = 3;
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].slave_response_mode = RESP_IN_ORDER;
