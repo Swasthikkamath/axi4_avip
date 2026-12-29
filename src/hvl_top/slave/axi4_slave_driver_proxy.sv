@@ -141,9 +141,6 @@
   //--------------------------------------------------------------------------------------------
   function void axi4_slave_driver_proxy::build_phase(uvm_phase phase);
     super.build_phase(phase);
-    if(!uvm_config_db #(virtual axi4_slave_driver_bfm)::get(this,"","axi4_slave_driver_bfm",axi4_slave_drv_bfm_h)) begin
-      `uvm_fatal(get_type_name(),"Cannot get axi4_slave_driver_bfm handle from uvm_config_db - was it set() in hdl_top/agent?");
-    end
   endfunction : build_phase
 
   //--------------------------------------------------------------------------------------------
@@ -155,6 +152,10 @@
   function void axi4_slave_driver_proxy::end_of_elaboration_phase(uvm_phase phase);
     super.end_of_elaboration_phase(phase);
     axi4_slave_mem_h = axi4_slave_memory::type_id::create("axi4_slave_mem_h");
+    // The bfm is looked up here because the config handle is set in connect_phase
+    if(!uvm_config_db #(virtual axi4_slave_driver_bfm)::get(this,"",$sformatf("axi4_slave_driver_bfm_%0d",axi4_slave_agent_cfg_h.slave_id),axi4_slave_drv_bfm_h)) begin
+      `uvm_fatal(get_type_name(),"Cannot get axi4_slave_driver_bfm handle from uvm_config_db - was it set() in hdl_top/agent?");
+    end
     axi4_slave_drv_bfm_h.axi4_slave_drv_proxy_h= this;
   endfunction  : end_of_elaboration_phase
 

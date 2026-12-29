@@ -13,6 +13,10 @@ class axi4_master_agent_config extends uvm_object;
   //Used for creating the agent in either passive or active mode
   uvm_active_passive_enum is_active=UVM_ACTIVE;  
   
+  //Variable: master_id
+  //Gives the master id, used to look up the bfms of this agent
+  int master_id;
+
   //Variable: has_coverage
   //Used for enabling the master agent coverage
   bit has_coverage;
@@ -110,6 +114,7 @@ function void axi4_master_agent_config::do_print(uvm_printer printer);
   super.do_print(printer);
   
   printer.print_string ("is_active",is_active.name());
+  printer.print_field ("master_id",  master_id, $bits(master_id),  UVM_DEC);
   printer.print_field ("has_coverage",  has_coverage, $bits(has_coverage),  UVM_DEC);
   
   //Memory Mapping Minimum and Maximum Address Range 

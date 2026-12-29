@@ -66,6 +66,53 @@ module hdl_top;
     $dumpvars(0, hdl_top);    // dump variables from the testbench top
   end
 
+`ifdef AXI_MODE_b2b
+  //-------------------------------------------------------
+  // Back to back : N master interfaces and M slave interfaces
+  // with the interconnect fabric between them
+  //-------------------------------------------------------
+  axi4_if master_if [NO_OF_MASTERS] (.aclk(aclk), .aresetn(aresetn));
+  axi4_if slave_if  [NO_OF_SLAVES]  (.aclk(aclk), .aresetn(aresetn));
+
+  axi_interconnect_cache #(
+    .NO_OF_MASTERS (NO_OF_MASTERS),
+    .NO_OF_SLAVES  (NO_OF_SLAVES),
+    .ADDRESS_WIDTH (ADDRESS_WIDTH),
+    .DATA_WIDTH    (DATA_WIDTH),
+    .ID_WIDTH      (ID_WIDTH),
+    .SLAVE_MEM_SIZE(SLAVE_MEMORY_SIZE)
+  ) axi_interconnect (
+    .aclk     (aclk),
+    .aresetn  (aresetn),
+    .master_if(master_if),
+    .slave_if (slave_if)
+  );
+
+  genvar i;
+  generate
+    for (i=0; i<NO_OF_MASTERS; i++) begin : MASTER_BFM
+      axi4_master_agent_bfm #(.MASTER_ID(i)) axi4_master_agent_bfm_h(master_if[i]);
+      // Not driven by the fabric
+      assign master_if[i].buser = '0;
+      assign master_if[i].ruser = '0;
+    end
+    for (i=0; i<NO_OF_SLAVES; i++) begin : SLAVE_BFM
+      axi4_slave_agent_bfm #(.SLAVE_ID(i)) axi4_slave_agent_bfm_h(slave_if[i]);
+      // Not driven by the fabric
+      assign slave_if[i].awlock   = '0;
+      assign slave_if[i].awprot   = '0;
+      assign slave_if[i].awqos    = '0;
+      assign slave_if[i].awregion = '0;
+      assign slave_if[i].awuser   = '0;
+      assign slave_if[i].wuser    = '0;
+      assign slave_if[i].arlock   = '0;
+      assign slave_if[i].arprot   = '0;
+      assign slave_if[i].arqos    = '0;
+      assign slave_if[i].arregion = '0;
+      assign slave_if[i].aruser   = '0;
+    end
+  endgenerate
+`else
   // Variable : intf
   // axi4 Interface Instantiation
   axi4_if intf(.aclk(aclk),
@@ -85,7 +132,103 @@ module hdl_top;
       defparam axi4_slave_agent_bfm[i].axi4_slave_agent_bfm_h.SLAVE_ID = i;
     end
   endgenerate
-  
+`endif
+
+  //-------------------------------------------------------
+  // Protocol assertions
+  // A bind by type reaches every instance of that type, so it is written once
+  // here and not inside the agent bfm, where N agents would bind it N times
+  //-------------------------------------------------------
+  bind axi4_master_monitor_bfm master_assertions M_A (.aclk(aclk),
+                                                      .aresetn(aresetn),
+                                                      .awid(awid),
+                                                      .awaddr(awaddr),
+                                                      .awlen(awlen),
+                                                      .awsize(awsize),
+                                                      .awburst(awburst),
+                                                      .awlock(awlock),
+                                                      .awcache(awcache),
+                                                      .awprot(awprot),
+                                                      .awvalid(awvalid),
+                                                      .awready(awready),
+                                                      .wdata(wdata),
+                                                      .wstrb(wstrb),
+                                                      .wlast(wlast),
+                                                      .wuser(wuser),
+                                                      .wvalid(wvalid),
+                                                      .wready(wready),
+                                                      .bid(bid),
+                                                      .buser(buser),
+                                                      .bvalid(bvalid),
+                                                      .bready(bready),
+                                                      .bresp(bresp),
+                                                      .arid(arid),
+                                                      .araddr(araddr),  
+                                                      .arlen(arlen),   
+                                                      .arsize(arsize), 
+                                                      .arburst(arburst), 
+                                                      .arlock(arlock),  
+                                                      .arcache(arcache), 
+                                                      .arprot(arprot),
+                                                      .arqos(arqos),   
+                                                      .arregion(arregion), 
+                                                      .aruser(aruser),  
+                                                      .arvalid(arvalid), 
+                                                      .arready(arready),
+                                                      .rid(rid),
+                                                      .rdata(rdata),
+                                                      .rresp(rresp),
+                                                      .rlast(rlast),
+                                                      .ruser(ruser),
+                                                      .rvalid(rvalid),
+                                                      .rready(rready)
+                                                    );
+
+  bind axi4_slave_monitor_bfm slave_assertions S_A (.aclk(aclk),
+                                                   .aresetn(aresetn),
+                                                   .awid(awid),
+                                                   .awaddr(awaddr),
+                                                   .awlen(awlen),
+                                                   .awsize(awsize),
+                                                   .awburst(awburst),
+                                                   .awlock(awlock),
+                                                   .awcache(awcache),
+                                                   .awprot(awprot),
+                                                   .awvalid(awvalid),
+                                                   .awready(awready),
+                                                   .wdata(wdata),
+                                                   .wstrb(wstrb),
+                                                   .wlast(wlast),
+                                                   .wuser(wuser),
+                                                   .wvalid(wvalid),
+                                                   .wready(wready),
+                                                   .bid(bid),
+                                                   .buser(buser),
+                                                   .bvalid(bvalid),
+                                                   .bready(bready),
+                                                   .bresp(bresp),
+                                                   .arid(arid),
+                                                   .araddr(araddr),  
+                                                   .arlen(arlen),   
+                                                   .arsize(arsize), 
+                                                   .arburst(arburst), 
+                                                   .arlock(arlock),  
+                                                   .arcache(arcache), 
+                                                   .arprot(arprot),
+                                                   .arqos(arqos),   
+                                                   .arregion(arregion), 
+                                                   .aruser(aruser),  
+                                                   .arvalid(arvalid), 
+                                                   .arready(arready),
+                                                   .rid(rid),
+                                                   .rdata(rdata),
+                                                   .rresp(rresp),
+                                                   .rlast(rlast),
+                                                   .ruser(ruser),
+                                                   .rvalid(rvalid),
+                                                   .rready(rready)
+                                                  );
+
 endmodule : hdl_top
 
 `endif

@@ -94,6 +94,10 @@ interface axi4_master_driver_bfm(input bit                      aclk,
   task wait_for_aresetn();
     @(negedge aresetn);
     `uvm_info(name,$sformatf("SYSTEM RESET DETECTED"),UVM_HIGH)
+`ifdef AXI_MODE_b2b
+    // The fabric arbitrates over all masters, so an idle one must not drive X
+    default_values();
+`endif
     @(posedge aresetn);
     `uvm_info(name,$sformatf("SYSTEM RESET DEACTIVATED"),UVM_HIGH)
   endtask : wait_for_aresetn
