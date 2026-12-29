@@ -18,6 +18,7 @@
 +incdir+../../src/hvl_top/test/back_to_back/
 +incdir+../../src/hdl_top/slave_agent_bfm
 +incdir+../../src/hdl_top/axi4_interface
++incdir+../../src/hdl_top/axi4_interconnect
 ../../src/globals/axi4_globals_pkg.sv
 ../../src/hvl_top/master/axi4_master_pkg.sv
 ../../src/hvl_top/slave/axi4_slave_pkg.sv
@@ -35,6 +36,8 @@
 //../../src/hvl_top/test/standalone_slave/axi4_standalone_slave_test_pkg.sv //@MODE=slave
 ../../src/hvl_top/test/back_to_back/axi4_back_to_back_test_pkg.sv //@MODE=b2b
 ../../src/hdl_top/axi4_interface/axi4_if.sv
+// Includes axi4_decoder.sv and axi4_cache_controller.sv
+../../src/hdl_top/axi4_interconnect/axi4_interconnect.sv //@MODE=b2b
 ../../src/hdl_top/master_agent_bfm/axi4_master_driver_bfm.sv
 ../../src/hdl_top/master_agent_bfm/axi4_master_monitor_bfm.sv
 ../../src/hdl_top/master_agent_bfm/axi4_master_agent_bfm.sv
