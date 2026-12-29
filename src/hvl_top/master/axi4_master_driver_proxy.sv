@@ -418,7 +418,7 @@ task axi4_master_driver_proxy::axi4_read_task();
       axi4_master_drv_bfm_h.axi4_read_address_channel_task(struct_read_packet,struct_cfg);
       axi4_master_drv_bfm_h.axi4_read_data_channel_task(struct_read_packet,struct_cfg);
       //Converting transactions into struct data type
-      axi4_master_seq_item_converter::to_read_class(struct_read_packet,req_rd);
+      axi4_master_seq_item_converter::to_read_class(struct_read_packet,req_rd,1);
 
       rsp_rd = RSP :: type_id :: create("RSP OBJECT"); 
       rsp_rd.set_id_info(req_rd);
@@ -509,7 +509,7 @@ struct_read_data_packet),UVM_MEDIUM);
  
           read_channel_key.put(1);
           //Converting transactions into struct data type
-          axi4_master_seq_item_converter::to_read_class(struct_read_data_packet,local_master_read_data_tx);
+          axi4_master_seq_item_converter::to_read_class(struct_read_data_packet,local_master_read_data_tx,1);
 
         end
       join_any

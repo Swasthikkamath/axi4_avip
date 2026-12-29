@@ -16,7 +16,7 @@ class axi4_slave_seq_item_converter extends uvm_object;
   extern static function void from_write_class(input axi4_slave_tx input_conv_h, output axi4_write_transfer_char_s output_conv);
   extern static function void from_read_class(input axi4_slave_tx input_conv_h, output axi4_read_transfer_char_s output_conv);
   extern static function void to_write_class(input axi4_write_transfer_char_s input_conv_h, inout axi4_slave_tx output_conv_h);
-  extern static function void to_read_class(input axi4_read_transfer_char_s input_conv_h, inout axi4_slave_tx output_conv_h);
+  extern static function void to_read_class(input axi4_read_transfer_char_s input_conv_h, inout axi4_slave_tx output_conv_h, input bit has_data = 0);
   
   extern static function void tx_write_packet(input axi4_slave_tx input_addr_h, input axi4_slave_tx input_data_h,input axi4_slave_tx input_resp_h,output axi4_slave_tx packet_h);
   extern static function void tx_read_packet(input axi4_slave_tx input_addr_h, input axi4_slave_tx input_data_h,output axi4_slave_tx packet_h);
@@ -225,12 +225,13 @@ endfunction : to_write_class
 
 
 //--------------------------------------------------------------------------------------------      
-// Function: to_read_class                                                                               
+// Function: to_read_class
+// has_data is 1 when the struct holds arlen+1 sampled read beats, so that a beat of zero data is kept
 // Converting struct data items into seq_item transactions                                          
 // Parameters:                                                                                      
 // name - axi4_slave_tx, axi4_read_transfer_char_s                                                      
 //--------------------------------------------------------------------------------------------      
-function void axi4_slave_seq_item_converter::to_read_class( input axi4_read_transfer_char_s input_conv_h, inout axi4_slave_tx output_conv_h);
+function void axi4_slave_seq_item_converter::to_read_class( input axi4_read_transfer_char_s input_conv_h, inout axi4_slave_tx output_conv_h, input bit has_data = 0);
  int i;
 
   $cast(output_conv_h.arid,input_conv_h.arid);
@@ -268,7 +269,7 @@ function void axi4_slave_seq_item_converter::to_read_class( input axi4_read_tran
 
   `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("after reading arlength = \n %0d",input_conv_h.arlen),UVM_FULL);
 
-  while(input_conv_h.rdata[i] != 0)begin
+  while(input_conv_h.rdata[i] != 0 || (has_data && i <= input_conv_h.arlen))begin
       output_conv_h.rdata[i] = input_conv_h.rdata[i];
       i++;
     end
@@ -308,13 +309,13 @@ function  void axi4_slave_seq_item_converter::tx_write_packet(input axi4_slave_t
   packet_h.awcache=input_addr_h.awcache;
   `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("combined addr packet=\n%s",packet_h.sprint),UVM_FULL);
 
-  for(int i=0;i<input_data_h.wdata[i];i++) begin
+  for(int i=0;i<input_addr_h.awlen+1;i++) begin
     packet_h.wdata[i] = input_data_h.wdata[i];
   end
 
   `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("combined data packet after writing wdata= %0p",packet_h.wdata[i]),UVM_FULL);
 
-  for(int i=0;i<input_data_h.wdata[i];i++) begin
+  for(int i=0;i<input_addr_h.awlen+1;i++) begin
     packet_h.wstrb[i] = input_data_h.wstrb[i];
   end
   `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("combined packet for strobe after writing wstrb =  %0p",packet_h.wstrb[i]),UVM_FULL);
@@ -396,14 +397,14 @@ function void axi4_slave_seq_item_converter::to_write_addr_data_class(input axi4
   output_conv_h.awqos = waddr_packet.awqos;
 
   foreach(input_conv_h.wdata[i]) begin
-    if(input_conv_h.wdata[i] != 0)begin
+    if(input_conv_h.wdata[i] != 0 || input_conv_h.wstrb[i] != 0)begin
       output_conv_h.wdata.push_front(input_conv_h.wdata[i]);
       `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("After converting wdata[%0d] =  %0h",i,output_conv_h.wdata[i]),UVM_FULL);
     end
   end
 
   foreach(input_conv_h.wdata[i]) begin
-    if(input_conv_h.wdata[i] != 0)begin
+    if(input_conv_h.wdata[i] != 0 || input_conv_h.wstrb[i] != 0)begin
       output_conv_h.wstrb.push_front(input_conv_h.wstrb[i]);
       `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("After converting wstrb[%0d] =  %0d",i,output_conv_h.wstrb[i]),UVM_FULL);
     end
@@ -445,14 +446,14 @@ function void axi4_slave_seq_item_converter::to_write_addr_data_resp_class(input
   output_conv_h.awqos = waddr_data_packet.awqos;
 
   foreach(waddr_data_packet.wdata[i]) begin
-    if(waddr_data_packet.wdata[i] != 0)begin
+    if(waddr_data_packet.wdata[i] != 0 || waddr_data_packet.wstrb[i] != 0)begin
       output_conv_h.wdata.push_back(waddr_data_packet.wdata[i]);
       `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("After converting wdata[%0d] =  %0h",i,output_conv_h.wdata[i]),UVM_FULL);
     end
   end
 
   foreach(waddr_data_packet.wdata[i]) begin
-    if(waddr_data_packet.wdata[i] != 0)begin
+    if(waddr_data_packet.wdata[i] != 0 || waddr_data_packet.wstrb[i] != 0)begin
       output_conv_h.wstrb.push_back(waddr_data_packet.wstrb[i]);
       `uvm_info("axi4_slave_seq_item_conv_class",$sformatf("After converting wstrb[%0d] =  %0d",i,output_conv_h.wstrb[i]),UVM_FULL);
     end

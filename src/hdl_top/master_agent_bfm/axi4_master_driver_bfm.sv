@@ -288,6 +288,9 @@ task axi4_write_address_channel_task (inout axi4_write_transfer_char_s data_writ
 
       if(axiMasterCb.rlast === 1'b1)begin
         i=0;
+        // Low right after the last beat, else the first beat of a following burst
+        // is accepted here and never sampled
+        axiMasterCb.rready <= 1'b0;
         break;
       end
     end

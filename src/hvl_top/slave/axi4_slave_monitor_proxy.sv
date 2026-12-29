@@ -249,7 +249,7 @@ task axi4_slave_monitor_proxy::axi4_slave_read_data();
 
     axi4_slave_cfg_converter::from_class(axi4_slave_agent_cfg_h, struct_cfg);
     axi4_slave_mon_bfm_h.axi4_read_data_sampling(struct_read_packet,struct_cfg);
-    axi4_slave_seq_item_converter::to_read_class(struct_read_packet,req_rd);
+    axi4_slave_seq_item_converter::to_read_class(struct_read_packet,req_rd,1);
     
     
     $cast(req_rd_clone_packet,req_rd.clone());

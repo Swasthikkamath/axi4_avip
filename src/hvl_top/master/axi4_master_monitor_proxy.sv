@@ -312,7 +312,7 @@ task axi4_master_monitor_proxy::axi4_read_data();
 
     axi4_master_cfg_converter::from_class(axi4_master_agent_cfg_h, struct_cfg);
     axi4_master_mon_bfm_h.axi4_read_data_sampling(struct_read_packet,struct_cfg);
-axi4_master_seq_item_converter::to_read_class(struct_read_packet,req_rd);
+axi4_master_seq_item_converter::to_read_class(struct_read_packet,req_rd,1);
    // axi4_master_read_fifo_h.get(local_read_addr_packet);
     
     //axi4_master_seq_item_converter::to_read_addr_data_class(local_read_addr_packet,struct_read_packet,req_rd);
