@@ -31,8 +31,9 @@
     //Runtime write tracker shared across write & read seq instances.
     //A write id lives in inflight_* from issue until its get_response(id)
     //returns (BRESP done); then its base moves to committed_base (safe to read).
-    static int inflight_base[int];   //id -> base address, still outstanding
-    static int inflight_span[int];   //id -> byte span
+    //Ids repeat between masters, so the key is "<sequencer instance>_<id>"
+    static int inflight_base[string];   //key -> base address, still outstanding
+    static int inflight_span[string];   //key -> byte span
     static int committed_base[$];    //bases whose BRESP has returned
     static int addr_guard = 64;      //"close to" band in bytes
 
@@ -75,18 +76,20 @@
         end
         finish_item(req);
         //mark this write in-flight the moment it is issued
-        inflight_base[req.get_transaction_id()] = req.awaddr;
-        inflight_span[req.get_transaction_id()] = (req.awlen+1)*(2**req.awsize);
+        inflight_base[$sformatf("%0d_%0d",m_sequencer.get_inst_id(),req.get_transaction_id())] = req.awaddr;
+        inflight_span[$sformatf("%0d_%0d",m_sequencer.get_inst_id(),req.get_transaction_id())] = (req.awlen+1)*(2**req.awsize);
         fork
+          //Evaluated here and not in the thread, where req is already the next item
+          automatic int id = req.get_transaction_id();
+          automatic string key = $sformatf("%0d_%0d",m_sequencer.get_inst_id(),req.get_transaction_id());
           begin
-            automatic int id = req.get_transaction_id();
             RSP rsp;
             `uvm_info(get_type_name(),$sformatf("Waiting for response of transaction id = %0d",id),UVM_MEDIUM)
             get_response(rsp,id);
             //BRESP received -> this address is committed and safe to read back
-            committed_base.push_back(inflight_base[id]);
-            inflight_base.delete(id);
-            inflight_span.delete(id);
+            committed_base.push_back(inflight_base[key]);
+            inflight_base.delete(key);
+            inflight_span.delete(key);
             transCount++;
             `uvm_info(get_type_name(),$sformatf("Response received, response count = %0d",transCount),UVM_MEDIUM)
           end
@@ -104,9 +107,9 @@
         //and can only read back already-committed addresses
         req.avoid_base = {};
         req.avoid_span = {};
-        foreach(inflight_base[id]) begin
-          req.avoid_base.push_back(inflight_base[id]);
-          req.avoid_span.push_back(inflight_span[id] + 2*addr_guard);
+        foreach(inflight_base[key]) begin
+          req.avoid_base.push_back(inflight_base[key]);
+          req.avoid_span.push_back(inflight_span[key] + 2*addr_guard);
         end
         req.readback_base = committed_base;
 
@@ -120,8 +123,8 @@
 
         finish_item(req);
         fork
+          automatic int id = req.get_transaction_id();
           begin  
-            automatic int id = req.get_transaction_id();
             RSP rsp;
             get_response(rsp,id);
             transCount++;

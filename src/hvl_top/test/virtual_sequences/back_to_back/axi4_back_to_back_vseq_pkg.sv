@@ -24,6 +24,7 @@ package axi4_back_to_back_vseq_pkg;
   // Importing the required virtual sequences
   //-------------------------------------------------------
   import axi4_vseq_base_pkg::*;
+  `include "axi4_virtual_back_to_back_base_seq.sv"
   `include "axi4_virtual_back_to_back_write_seq.sv"
   `include "axi4_virtual_back_to_back_read_seq.sv"
   `include "axi4_virtual_back_to_back_write_read_seq.sv"
