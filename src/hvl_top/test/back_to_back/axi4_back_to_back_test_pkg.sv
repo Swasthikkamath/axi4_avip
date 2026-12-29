@@ -102,6 +102,8 @@ package axi4_back_to_back_test_pkg;
   `include "axi4_back_to_back_outstanding_128b_wrap_burst_write_read_test.sv"
   `include "axi4_back_to_back_outstanding_256b_wrap_burst_write_read_test.sv"
   `include "axi4_back_to_back_outstanding_512b_wrap_burst_write_read_test.sv"
+  `include "axi4_back_to_back_non_outstanding_cache_attribute_write_read_test.sv"
+  `include "axi4_back_to_back_outstanding_cache_attribute_write_read_test.sv"
 
 endpackage : axi4_back_to_back_test_pkg
 

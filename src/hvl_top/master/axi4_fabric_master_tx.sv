@@ -7,7 +7,8 @@
 // axi4_master_tx through a factory override in b2b mode.
 //  - the address reaches every slave window : [0 : NO_OF_SLAVES*4096-1]
 //  - 32 bit aligned beats, and a burst stays inside one 16 byte cache line
-//  - write back, read and write allocate attributes only
+//  - write back, read and write allocate attributes. axi4_fabric_cache_master_tx drives
+//    the other AxCACHE values
 // The id is limited to the local id by awid_c0 and arid_c0 of axi4_master_tx.
 //--------------------------------------------------------------------------------------------
 class axi4_fabric_master_tx extends axi4_master_tx;
