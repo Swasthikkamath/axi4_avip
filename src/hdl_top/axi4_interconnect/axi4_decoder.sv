@@ -91,25 +91,52 @@ module axi4_decoder #(
     input  logic [NO_OF_SLAVES-1:0]       cache_rlast
 );
  
+    // Granted master of each slave port, -1 when there is no grant
     int wr_active_master [NO_OF_SLAVES];
     int wr_prev_grant    [NO_OF_SLAVES];
     int rd_active_master [NO_OF_SLAVES];
     int rd_prev_grant    [NO_OF_SLAVES];
- 
-    int slave_aw_order  [NO_OF_SLAVES] [$];
-    int master_aw_order [NO_OF_MASTERS][$];
- 
-    int wr_w_slave [NO_OF_MASTERS];
- 
-    typedef int slave_q_t[$];
-    slave_q_t wr_respOrder [NO_OF_MASTERS][int];
-    slave_q_t rd_respOrder [NO_OF_MASTERS][int];
- 
-    logic wr_just_released [NO_OF_SLAVES];
-    logic wr_slave_busy [NO_OF_SLAVES];
-    logic rd_just_released [NO_OF_SLAVES];
-    logic rd_slave_busy [NO_OF_SLAVES];
- 
+
+    // Each slave port has at most one write and one read outstanding, from the
+    // address handshake to the last response handshake. Its owner is kept here.
+    logic [NO_OF_SLAVES-1:0] wr_slave_busy;
+    logic [NO_OF_SLAVES-1:0] rd_slave_busy;
+    logic [MASTER_BITS-1:0]  wr_owner    [NO_OF_SLAVES];
+    logic [ID_WIDTH-1:0]     wr_owner_id [NO_OF_SLAVES];
+    logic [MASTER_BITS-1:0]  rd_owner    [NO_OF_SLAVES];
+    logic [ID_WIDTH-1:0]     rd_owner_id [NO_OF_SLAVES];
+
+    // Order. Bit t of entry s is set while slave port t holds an older transaction
+    // that has to finish before the one on slave port s :
+    //   wr_before, rd_before : same master and same ID, for the responses
+    //   w_before             : same master, for the write data
+    logic [NO_OF_SLAVES-1:0] wr_before [NO_OF_SLAVES];
+    logic [NO_OF_SLAVES-1:0] rd_before [NO_OF_SLAVES];
+    logic [NO_OF_SLAVES-1:0] w_before  [NO_OF_SLAVES];
+    logic [NO_OF_SLAVES-1:0] w_pending;      // write data not finished
+
+    // Response selected for each master. It is held until it is accepted, a read
+    // burst until its last beat, so that a second slave cannot replace it.
+    logic [$clog2(NO_OF_SLAVES)-1:0] b_sel        [NO_OF_MASTERS];
+    logic [$clog2(NO_OF_SLAVES)-1:0] r_sel        [NO_OF_MASTERS];
+    logic [$clog2(NO_OF_SLAVES)-1:0] b_hold_slave [NO_OF_MASTERS];
+    logic [$clog2(NO_OF_SLAVES)-1:0] r_hold_slave [NO_OF_MASTERS];
+    logic [NO_OF_MASTERS-1:0]        b_hold;
+    logic [NO_OF_MASTERS-1:0]        r_hold;
+
+    // Handshakes per slave port
+    logic [NO_OF_SLAVES-1:0] aw_done, w_done, b_done, ar_done, r_done;
+
+    always_comb begin
+        for (int s = 0; s < NO_OF_SLAVES; s++) begin
+            aw_done[s] = cache_awvalid[s] && cache_awready[s];
+            w_done[s]  = cache_wvalid[s]  && cache_wready[s] && cache_wlast[s];
+            b_done[s]  = cache_bvalid[s]  && cache_bready[s];
+            ar_done[s] = cache_arvalid[s] && cache_arready[s];
+            r_done[s]  = cache_rvalid[s]  && cache_rready[s] && cache_rlast[s];
+        end
+    end
+
     generate
         for (genvar s = 0; s < NO_OF_SLAVES; s++) begin : M2S
             always_comb begin
@@ -148,13 +175,12 @@ module axi4_decoder #(
                     end
                 end
  
-                for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                    if (wr_w_slave[m] != -1 && wr_w_slave[m] == s) begin
-                        cache_wvalid[s] = m_wvalid[m];
-                        cache_wdata[s]  = m_wdata[m];
-                        cache_wstrb[s]  = m_wstrb[m];
-                        cache_wlast[s]  = m_wlast[m];
-                    end
+                // Write data follows the order of the write addresses of its master
+                if (w_pending[s] && w_before[s] == '0) begin
+                    cache_wvalid[s] = m_wvalid[wr_owner[s]];
+                    cache_wdata[s]  = m_wdata[wr_owner[s]];
+                    cache_wstrb[s]  = m_wstrb[wr_owner[s]];
+                    cache_wlast[s]  = m_wlast[wr_owner[s]];
                 end
  
                 if (rd_active_master[s] != -1) begin
@@ -175,11 +201,9 @@ module axi4_decoder #(
     endgenerate
  
     always_comb begin
-        logic [NO_OF_SLAVES-1:0] b_allowed;
-        logic [NO_OF_SLAVES-1:0] r_allowed;
-        b_allowed = '0;
-        r_allowed = '0;
- 
+        bit b_found;
+        bit r_found;
+
         for (int m = 0; m < NO_OF_MASTERS; m++) begin
             m_awready[m] = '0;
             m_wready[m]  = '0;
@@ -192,219 +216,168 @@ module axi4_decoder #(
             m_rresp[m]   = '0;
             m_rid[m]     = '0;
             m_rlast[m]   = '0;
+            b_sel[m]     = '0;
+            r_sel[m]     = '0;
         end
- 
+
         for (int s = 0; s < NO_OF_SLAVES; s++) begin
             cache_bready[s] = '0;
             cache_rready[s] = '0;
         end
- 
+
         for (int s = 0; s < NO_OF_SLAVES; s++) begin
-            if (wr_active_master[s] != -1) begin
+            if (wr_active_master[s] != -1)
                 m_awready[wr_active_master[s]] = cache_awready[s];
-                $display("DECODER AW/AR ready pass-through write T=%0t wr_active_master[%0d] = %0d",
-                         $time, s, wr_active_master[s]);
-            end
-            if (rd_active_master[s] != -1) begin
+            if (rd_active_master[s] != -1)
                 m_arready[rd_active_master[s]] = cache_arready[s];
-                $display("DECODER AW/AR ready pass-through read T=%0t rd_active_master[%0d] = %0d",$time, s, rd_active_master[s]);
-            end
+            if (w_pending[s] && w_before[s] == '0)
+                m_wready[wr_owner[s]] = cache_wready[s];
         end
- 
+
+        // Only the selected slave port sees the ready of the master
         for (int m = 0; m < NO_OF_MASTERS; m++) begin
-            if (wr_w_slave[m] != -1)
-                m_wready[m] = cache_wready[wr_w_slave[m]];
-        end
- 
-        for (int s = 0; s < NO_OF_SLAVES; s++) begin
-            if (cache_bvalid[s]) begin
-                automatic logic [MASTER_BITS-1:0] master_index;
-                automatic logic [ID_WIDTH-1:0]    axi_id;
-                master_index = cache_bid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
-                axi_id       = cache_bid[s][ID_WIDTH-1:0];
-                $display("[DECODER_BRESP_CHECK] time=%0t s=%0d cache_bid=0x%0h master_index=%0d axi_id=0x%0h respOrder_front=%0d",$time, s, cache_bid[s], master_index, axi_id,(wr_respOrder[master_index].exists(int'(axi_id)) && wr_respOrder[master_index][int'(axi_id)].size()>0) ? wr_respOrder[master_index][int'(axi_id)][0] : -1);
- 
-                if (wr_respOrder[master_index].exists(int'(axi_id)) &&
-                    wr_respOrder[master_index][int'(axi_id)].size() > 0 &&
-                    wr_respOrder[master_index][int'(axi_id)][0] == s) begin
- 
-                    if (!m_bvalid[master_index]) begin
-                        m_bvalid[master_index] = cache_bvalid[s];
-                        m_bresp[master_index]  = cache_bresp[s];
-                        m_bid[master_index]    = axi_id;
-                        b_allowed[s]           = 1'b1;
+            b_found = 1'b0;
+            if (b_hold[m]) begin
+                b_found  = 1'b1;
+                b_sel[m] = b_hold_slave[m];
+            end else begin
+                for (int s = 0; s < NO_OF_SLAVES; s++) begin
+                    if (!b_found && cache_bvalid[s] && wr_slave_busy[s] &&
+                        int'(wr_owner[s]) == m && wr_before[s] == '0) begin
+                        b_found  = 1'b1;
+                        b_sel[m] = s[$clog2(NO_OF_SLAVES)-1:0];
                     end
-                    cache_bready[s] = m_bready[master_index];
+                end
+            end
+            if (b_found) begin
+                m_bvalid[m]            = cache_bvalid[b_sel[m]];
+                m_bresp[m]             = cache_bresp[b_sel[m]];
+                m_bid[m]               = cache_bid[b_sel[m]][ID_WIDTH-1:0];
+                cache_bready[b_sel[m]] = m_bready[m];
+            end
+
+            r_found = 1'b0;
+            if (r_hold[m]) begin
+                r_found  = 1'b1;
+                r_sel[m] = r_hold_slave[m];
+            end else begin
+                for (int s = 0; s < NO_OF_SLAVES; s++) begin
+                    if (!r_found && cache_rvalid[s] && rd_slave_busy[s] &&
+                        int'(rd_owner[s]) == m && rd_before[s] == '0) begin
+                        r_found  = 1'b1;
+                        r_sel[m] = s[$clog2(NO_OF_SLAVES)-1:0];
+                    end
+                end
+            end
+            if (r_found) begin
+                m_rvalid[m]            = cache_rvalid[r_sel[m]];
+                m_rdata[m]             = cache_rdata[r_sel[m]];
+                m_rresp[m]             = cache_rresp[r_sel[m]];
+                m_rlast[m]             = cache_rlast[r_sel[m]];
+                m_rid[m]               = cache_rid[r_sel[m]][ID_WIDTH-1:0];
+                cache_rready[r_sel[m]] = m_rready[m];
+            end
+        end
+    end
+
+    // =====================================================================
+    // WRITE CONTROL : sole driver of every wr_*, w_* and b_hold* register
+    // =====================================================================
+    always_ff @(posedge aclk or negedge aresetn) begin
+        if (!aresetn) begin
+            for (int s = 0; s < NO_OF_SLAVES; s++) begin
+                wr_active_master[s] <= -1;
+                wr_prev_grant[s]    <= -1;
+                wr_owner[s]         <= '0;
+                wr_owner_id[s]      <= '0;
+                wr_before[s]        <= '0;
+                w_before[s]         <= '0;
+            end
+            for (int m = 0; m < NO_OF_MASTERS; m++)
+                b_hold_slave[m] <= '0;
+            wr_slave_busy <= '0;
+            w_pending     <= '0;
+            b_hold        <= '0;
+        end else begin
+            for (int s = 0; s < NO_OF_SLAVES; s++) begin
+                if (aw_done[s]) begin
+                    $display("DECODER_AW_HANDSHAKE T=%0t Slave=%0d Master=%0d ID=%h",$time, s, wr_active_master[s], cache_awid[s]);
+                    wr_active_master[s] <= -1;
+                    wr_slave_busy[s]    <= 1'b1;
+                    w_pending[s]        <= 1'b1;
+                    wr_owner[s]         <= cache_awid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                    wr_owner_id[s]      <= cache_awid[s][ID_WIDTH-1:0];
+                    for (int t = 0; t < NO_OF_SLAVES; t++) begin
+                        wr_before[s][t] <= (t != s) && wr_slave_busy[t] && !b_done[t] &&
+                                           {wr_owner[t], wr_owner_id[t]} == cache_awid[s];
+                        w_before[s][t]  <= (t != s) && w_pending[t] && !w_done[t] &&
+                                           wr_owner[t] == cache_awid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                    end
                 end else begin
-                    cache_bready[s] = 1'b0;
-                end
-            end
-        end
- 
-        for (int s = 0; s < NO_OF_SLAVES; s++) begin
-            if (cache_rvalid[s]) begin
-                automatic logic [MASTER_BITS-1:0] master_index;
-                automatic logic [ID_WIDTH-1:0]    axi_id;
-                master_index = cache_rid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
-                axi_id       = cache_rid[s][ID_WIDTH-1:0];
- 
-                if (rd_respOrder[master_index].exists(int'(axi_id)) &&
-                    rd_respOrder[master_index][int'(axi_id)].size() > 0 &&
-                    rd_respOrder[master_index][int'(axi_id)][0] == s) begin
- 
-                    if (m_rvalid[master_index] == 1'b0) begin
-                        m_rvalid[master_index] = cache_rvalid[s];
-                        m_rdata[master_index]  = cache_rdata[s];
-                        m_rresp[master_index]  = cache_rresp[s];
-                        m_rlast[master_index]  = cache_rlast[s];
-                        m_rid[master_index]    = axi_id;
-                        r_allowed[s]           = 1'b1;
+                    wr_before[s] <= wr_before[s] & ~b_done;
+                    w_before[s]  <= w_before[s]  & ~w_done;
+                    if (w_done[s]) w_pending[s]     <= 1'b0;
+                    if (b_done[s]) wr_slave_busy[s] <= 1'b0;
+                    if (wr_active_master[s] == -1 && !wr_slave_busy[s]) begin
+                        int next;
+                        next = select_master(s, 1);
+                        if (next != -1) begin
+                            wr_active_master[s] <= next;
+                            wr_prev_grant[s]    <= next;
+                        end
                     end
                 end
             end
- 
-            if (r_allowed[s]) begin
-                automatic logic [MASTER_BITS-1:0] m_idx =
-                    cache_rid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
-                cache_rready[s] = m_rready[m_idx];
+            for (int m = 0; m < NO_OF_MASTERS; m++) begin
+                b_hold[m]       <= m_bvalid[m] && !m_bready[m];
+                b_hold_slave[m] <= b_sel[m];
             end
         end
     end
- 
-    always_ff @(posedge aclk or negedge aresetn) begin
-        if (!aresetn) begin
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                master_aw_order[m].delete();
-                wr_w_slave[m] = -1;
-            end
-        end else begin
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                $display("%0t:in always block m_awvalid[%d] = %b | m_awaddr[%d] = %b", $time,m,m_awvalid[m],m, m_awaddr[m]);
-                if (m_awvalid[m] && m_awready[m]) begin
-                    int s;
-                    s = map_slave_addr(m_awaddr[m]);
-                    master_aw_order[m].push_back(s);
-                    wr_respOrder[m][int'(m_awid[m])].push_back(s);
-                    wr_w_slave[m] = master_aw_order[m][0];
-                end
-            end
- 
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                if (m_arvalid[m] && m_arready[m]) begin
-                    automatic int s = map_slave_addr(m_araddr[m]);
-                    rd_respOrder[m][int'(m_arid[m])].push_back(s);
-                end
-            end
- 
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                if (m_wvalid[m] && m_wready[m] && m_wlast[m]) begin
-                    if (master_aw_order[m].size() > 0)
-                        void'(master_aw_order[m].pop_front());
-                    if (master_aw_order[m].size() > 0)
-                        wr_w_slave[m] = master_aw_order[m][0];
-                    else
-                        wr_w_slave[m] = -1;
-                end
-            end
-        end
-    end
- 
-    always_ff @(posedge aclk or negedge aresetn) begin 
-        if (!aresetn) begin
-            for (int s = 0; s < NO_OF_SLAVES; s++) begin
-                wr_active_master[s]  = -1;
-                wr_prev_grant[s]     = -1;
-                wr_just_released[s]  = 1'b0;
-                wr_slave_busy[s] = 1'b0;
-            end
-        end else begin
-            for (int s = 0; s < NO_OF_SLAVES; s++) begin
-                wr_just_released[s] = 1'b0;
- 
-                if (wr_active_master[s] == -1 && !wr_just_released[s] && !wr_slave_busy[s]) begin
-                    int next;
-                    next = select_master(s, 1);
-                    $display("[ARB_GRANT_ATTEMPT] time=%0t s=%0d selected=%0d wr_prev_grant=%0d", $time, s, next, wr_prev_grant[s]);
-                    if (next != -1) begin
-                        wr_active_master[s] = next;
-                        wr_prev_grant[s]    = next;
-                    end
-                end
-                else if (wr_active_master[s] != -1 &&
-                         m_awvalid[wr_active_master[s]] &&
-                         m_awready[wr_active_master[s]]) begin
-                    $display("DECODER_AW_HANDSHAKE T=%0t Slave=%0d Master=%0d ID=%h",
-                             $time, s, wr_active_master[s],{wr_active_master[s][MASTER_BITS-1:0],m_awid[wr_active_master[s]]});
-                    wr_active_master[s] = -1;
-                    wr_just_released[s] = 1'b1;
-                    wr_slave_busy[s]    = 1'b1;
-                end
-            end
-        end
-    end
- 
+
+    // =====================================================================
+    // READ CONTROL : sole driver of every rd_* and r_hold* register
+    // =====================================================================
     always_ff @(posedge aclk or negedge aresetn) begin
         if (!aresetn) begin
             for (int s = 0; s < NO_OF_SLAVES; s++) begin
-                rd_active_master[s]  = -1;
-                rd_prev_grant[s]     = -1;
-                rd_just_released[s]  = 1'b0;
-                rd_slave_busy[s]    = 1'b0;
+                rd_active_master[s] <= -1;
+                rd_prev_grant[s]    <= -1;
+                rd_owner[s]         <= '0;
+                rd_owner_id[s]      <= '0;
+                rd_before[s]        <= '0;
             end
+            for (int m = 0; m < NO_OF_MASTERS; m++)
+                r_hold_slave[m] <= '0;
+            rd_slave_busy <= '0;
+            r_hold        <= '0;
         end else begin
             for (int s = 0; s < NO_OF_SLAVES; s++) begin
-                rd_just_released[s] = 1'b0;
- 
-                if (rd_active_master[s] == -1 && !rd_just_released[s] && !rd_slave_busy[s]) begin
-                    int next;
-                    next = select_master(s, 0);
-                    if (next != -1) begin
-                        rd_active_master[s] = next;
-                        rd_prev_grant[s]    = next;
-                    end
-                end
-                else if (rd_active_master[s] != -1 &&
-                         m_arvalid[rd_active_master[s]] &&
-                         m_arready[rd_active_master[s]]) begin
-                     $display("DECODER_AR_HANDSHAKE T=%0t Slave=%0d Master=%0d ID=%h",$time,s,rd_active_master[s],{rd_active_master[s][MASTER_BITS-1:0],m_arid[rd_active_master[s]]});
-                    rd_active_master[s] = -1;
-                    rd_just_released[s] = 1'b1;
-                    rd_slave_busy[s]    = 1'b1;
-                end
-            end
-        end
-    end
- 
-    always_ff @(posedge aclk or negedge aresetn) begin
-        if (!aresetn) begin
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                wr_respOrder[m].delete();
-                rd_respOrder[m].delete();
-            end
-        end else begin
-            for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                if (m_bvalid[m] && m_bready[m]) begin
-                    automatic logic [ID_WIDTH-1:0] bid = m_bid[m];
-                    if (wr_respOrder[m].exists(int'(bid)) && wr_respOrder[m][int'(bid)].size() > 0) begin
-                        automatic int s;
-                        s = wr_respOrder[m][int'(bid)][0];       // ← which slave this B belongs to
-                        void'(wr_respOrder[m][int'(bid)].pop_front());
-                        wr_slave_busy[s] = 1'b0;            // ← clear busy same cycle
+                if (ar_done[s]) begin
+                    $display("DECODER_AR_HANDSHAKE T=%0t Slave=%0d Master=%0d ID=%h",$time, s, rd_active_master[s], cache_arid[s]);
+                    rd_active_master[s] <= -1;
+                    rd_slave_busy[s]    <= 1'b1;
+                    rd_owner[s]         <= cache_arid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                    rd_owner_id[s]      <= cache_arid[s][ID_WIDTH-1:0];
+                    for (int t = 0; t < NO_OF_SLAVES; t++)
+                        rd_before[s][t] <= (t != s) && rd_slave_busy[t] && !r_done[t] &&
+                                           {rd_owner[t], rd_owner_id[t]} == cache_arid[s];
+                end else begin
+                    rd_before[s] <= rd_before[s] & ~r_done;
+                    if (r_done[s]) rd_slave_busy[s] <= 1'b0;
+                    if (rd_active_master[s] == -1 && !rd_slave_busy[s]) begin
+                        int next;
+                        next = select_master(s, 0);
+                        if (next != -1) begin
+                            rd_active_master[s] <= next;
+                            rd_prev_grant[s]    <= next;
+                        end
                     end
                 end
             end
             for (int m = 0; m < NO_OF_MASTERS; m++) begin
-                if (m_rvalid[m] && m_rready[m] && m_rlast[m]) begin
-                    automatic logic [ID_WIDTH-1:0] rid = m_rid[m];
-                    if (rd_respOrder[m].exists(int'(rid)) &&
-                        rd_respOrder[m][int'(rid)].size() > 0) begin
-                        automatic int s;
-                        s = rd_respOrder[m][int'(rid)][0];  // which slave this R came from
-                        void'(rd_respOrder[m][int'(rid)].pop_front());
-                        rd_slave_busy[s] = 1'b0;
-                        $display("Releasing slave_busy for slave=%0d at time=%0t",s,$time);
-                    end
-                end
+                r_hold[m]       <= m_rvalid[m] && !(m_rready[m] && m_rlast[m]);
+                r_hold_slave[m] <= r_sel[m];
             end
         end
     end
