@@ -78,8 +78,8 @@
     bit[3:0] wr_resp_cnt;
 
     // Variables used for out of order support
-    bit[3:0] response_id_queue[$];
-    bit[3:0] response_id_cont_queue[$];
+    bit[EXT_ID_WIDTH-1:0] response_id_queue[$];
+    bit[EXT_ID_WIDTH-1:0] response_id_cont_queue[$];
     bit      drive_id_cont;
     bit      drive_rd_id_cont;
     axi4_read_transfer_char_s rd_response_id_queue[$];
@@ -197,7 +197,7 @@
           axi4_slave_tx              local_slave_addr_tx;
           axi4_write_transfer_char_s struct_write_packet;
           axi4_transfer_cfg_s        struct_cfg;
-          bit[3:0]                   local_awid;
+          bit[EXT_ID_WIDTH-1:0]                   local_awid;
 
           addr_tx=process::self();
           axi4_slave_seq_item_converter::from_write_class(req_wr,struct_write_packet);
@@ -239,7 +239,7 @@
           axi4_slave_tx              qos_value_check_1;
           axi4_write_transfer_char_s struct_write_packet;
           axi4_transfer_cfg_s        struct_cfg;
-          bit[3:0]                   bid_local;
+          bit[EXT_ID_WIDTH-1:0]                   bid_local;
           int                        end_wrap_addr;
           int                        start_wrap_addr;
 

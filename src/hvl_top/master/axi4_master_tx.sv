@@ -234,6 +234,10 @@ class axi4_master_tx extends uvm_sequence_item;
   //Used to generate the alligned address with respect to size
   constraint awaddr_c0 {soft awaddr < 1024 && awaddr > 0;}
 
+  //Constraint : awid_c0
+  //A master drives only its local id, the fabric adds the master index above it
+  constraint awid_c0 {awid < 2**ID_WIDTH;}
+
   //Constraint : awburst_c1
   //Restricting write burst to select only FIXED, INCR and WRAP types
 
@@ -291,6 +295,10 @@ class axi4_master_tx extends uvm_sequence_item;
   //Used to generate the alligned address with respect to size
   constraint araddr_c0 {soft araddr >0 && araddr <1024;}
   
+  //Constraint : arid_c0
+  //A master drives only its local id, the fabric adds the master index above it
+  constraint arid_c0 {arid < 2**ID_WIDTH;}
+
   //Constraint : arburst_c1
   //Restricting read burst to select only FIXED, INCR and WRAP types
   constraint arburst_c1 { soft arburst != READ_RESERVED;}
