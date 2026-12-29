@@ -22,6 +22,7 @@ class axi4_slave_memory extends uvm_object;
   extern virtual function void fifo_write(input bit [DATA_WIDTH-1:0]data);
   extern virtual function void fifo_read (output bit [DATA_WIDTH-1:0]data);
   extern virtual function bit is_slave_addr_exists(input bit [ADDRESS_WIDTH-1 :0]slave_address);
+  extern virtual function void preload(input bit [ADDRESS_WIDTH-1:0]min_address, input bit [ADDRESS_WIDTH-1:0]max_address);
 
 endclass : axi4_slave_memory
 
@@ -89,5 +90,19 @@ function bit axi4_slave_memory::is_slave_addr_exists(input bit [ADDRESS_WIDTH-1 
   is_slave_addr_exists = slave_memory.exists(slave_address);
 endfunction: is_slave_addr_exists
 
+//--------------------------------------------------------------------------------------------
+// Function: preload
+// Fills the address range of this slave with the pattern the fabric scoreboard seeds its
+// reference memory with : {4'hA,addr[3:0]} below 4096 and {4'hB,addr[3:0]} from 4096 on
+//
+// Parameters:
+//  min_address - first byte address of the slave
+//  max_address - last byte address of the slave
+//--------------------------------------------------------------------------------------------
+function void axi4_slave_memory::preload(input bit [ADDRESS_WIDTH-1:0]min_address, input bit [ADDRESS_WIDTH-1:0]max_address);
+  for(longint unsigned addr = min_address; addr <= max_address; addr++) begin
+    slave_memory[addr] = (addr < 4096) ? {4'hA, addr[3:0]} : {4'hB, addr[3:0]};
+  end
+endfunction : preload
 
 `endif

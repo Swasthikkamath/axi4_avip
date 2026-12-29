@@ -105,6 +105,7 @@
     extern virtual task run_phase(uvm_phase phase);
     extern virtual task axi4_write_task();
     extern virtual task axi4_read_task();
+    extern virtual function bit write_burst_in_range(input axi4_slave_tx addr_tx);
     extern virtual task task_memory_write(input axi4_slave_tx struct_write_packet);
     extern virtual task task_memory_read(input axi4_slave_tx read_pkt,ref axi4_read_transfer_char_s struct_read_packet);
   endclass : axi4_slave_driver_proxy
@@ -152,6 +153,10 @@
   function void axi4_slave_driver_proxy::end_of_elaboration_phase(uvm_phase phase);
     super.end_of_elaboration_phase(phase);
     axi4_slave_mem_h = axi4_slave_memory::type_id::create("axi4_slave_mem_h");
+`ifdef AXI_MODE_b2b
+    // Same start-up contents as the reference memory of the fabric scoreboard
+    axi4_slave_mem_h.preload(axi4_slave_agent_cfg_h.min_address,axi4_slave_agent_cfg_h.max_address);
+`endif
     // The bfm is looked up here because the config handle is set in connect_phase
     if(!uvm_config_db #(virtual axi4_slave_driver_bfm)::get(this,"",$sformatf("axi4_slave_driver_bfm_%0d",axi4_slave_agent_cfg_h.slave_id),axi4_slave_drv_bfm_h)) begin
       `uvm_fatal(get_type_name(),"Cannot get axi4_slave_driver_bfm handle from uvm_config_db - was it set() in hdl_top/agent?");
@@ -241,8 +246,6 @@
           axi4_write_transfer_char_s struct_write_packet;
           axi4_transfer_cfg_s        struct_cfg;
           bit[EXT_ID_WIDTH-1:0]                   bid_local;
-          int                        end_wrap_addr;
-          int                        start_wrap_addr;
 
           response_tx=process::self();
 
@@ -286,18 +289,7 @@
             axiSlaveDataQueue.delete(indexTracker[0]);
             `uvm_info(get_type_name(),$sformatf("WRITE_RESPONSE_CHANNEL::Slave driver sending out bid = %0d",local_slave_addr_tx.awid),UVM_MEDIUM)
             bid_local = local_slave_addr_tx.awid;
-            if(local_slave_addr_tx.awburst == WRITE_FIXED) begin 
-              end_wrap_addr =  local_slave_addr_tx.awaddr + ((2**local_slave_addr_tx.awsize));
-            end 
-            if(local_slave_addr_tx.awburst == WRITE_INCR) begin 
-              end_wrap_addr =  local_slave_addr_tx.awaddr + ((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize));
-            end 
-            if(local_slave_addr_tx.awburst == WRITE_WRAP) begin 
-              end_wrap_addr = local_slave_addr_tx.awaddr - int'(local_slave_addr_tx.awaddr%((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize)));
-              start_wrap_addr = end_wrap_addr + ((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize));
-            end 
-            `uvm_info("slave_driver_proxy",$sformatf("fifo_size = %0d",axi4_slave_write_data_out_fifo_h.used()),UVM_HIGH)
-            if(!((local_slave_addr_tx.awaddr inside {[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]}) && (end_wrap_addr inside{[axi4_slave_agent_cfg_h.min_address : axi4_slave_agent_cfg_h.max_address]}) && (start_wrap_addr inside{[axi4_slave_agent_cfg_h.min_address : axi4_slave_agent_cfg_h.max_address]}))) begin
+            if(!write_burst_in_range(local_slave_addr_tx)) begin
               struct_write_packet.bresp = WRITE_SLVERR;
             end 
             if(local_slave_addr_tx.awburst == WRITE_FIXED )begin //check fifo overrun
@@ -336,17 +328,7 @@
             local_slave_data_tx = axiSlaveDataQueue.pop_front();
             `uvm_info(get_type_name(),$sformatf("WRITE_RESPONSE_CHANNEL::Slave driver sending out bid = %0d",local_slave_addr_tx.awid),UVM_MEDIUM)
             bid_local = local_slave_addr_tx.awid;
-            if(local_slave_addr_tx.awburst == WRITE_FIXED) begin
-              end_wrap_addr =  local_slave_addr_tx.awaddr + ((2**local_slave_addr_tx.awsize));
-            end
-            if(local_slave_addr_tx.awburst == WRITE_INCR) begin
-              end_wrap_addr =  local_slave_addr_tx.awaddr + ((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize));
-            end
-            if(local_slave_addr_tx.awburst == WRITE_WRAP) begin
-              end_wrap_addr = local_slave_addr_tx.awaddr - int'(local_slave_addr_tx.awaddr%((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize)));
-              start_wrap_addr = end_wrap_addr + ((local_slave_addr_tx.awlen+1)*(2**local_slave_addr_tx.awsize));
-            end
-            if(!((local_slave_addr_tx.awaddr inside {[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]}) && (end_wrap_addr inside{[axi4_slave_agent_cfg_h.min_address : axi4_slave_agent_cfg_h.max_address]}) && (start_wrap_addr inside{[axi4_slave_agent_cfg_h.min_address : axi4_slave_agent_cfg_h.max_address]}))) begin
+            if(!write_burst_in_range(local_slave_addr_tx)) begin
               struct_write_packet.bresp = WRITE_SLVERR;
 
             end
@@ -532,6 +514,38 @@
     end
 
   endtask : axi4_read_task
+
+  //--------------------------------------------------------------------------------------------
+  // Function: write_burst_in_range
+  // Returns 1 when every byte of the write burst is inside the address range of this slave
+  //  FIXED : first to last byte of the one beat that is repeated
+  //  INCR  : first to last byte of the burst
+  //  WRAP  : the whole wrap window
+  // Parameters:
+  //  addr_tx - axi4_slave_tx holding the write address channel fields
+  //--------------------------------------------------------------------------------------------
+  function bit axi4_slave_driver_proxy::write_burst_in_range(input axi4_slave_tx addr_tx);
+    longint unsigned first_byte;
+    longint unsigned last_byte;
+    longint unsigned beat_bytes;
+    longint unsigned burst_bytes;
+
+    beat_bytes  = 2**addr_tx.awsize;
+    burst_bytes = (addr_tx.awlen + 1) * beat_bytes;
+    first_byte  = addr_tx.awaddr;
+
+    case(addr_tx.awburst)
+      WRITE_FIXED : last_byte = first_byte - (first_byte % beat_bytes) + beat_bytes - 1;
+      WRITE_WRAP  : begin
+        first_byte = first_byte - (first_byte % burst_bytes);
+        last_byte  = first_byte + burst_bytes - 1;
+      end
+      default     : last_byte = first_byte - (first_byte % beat_bytes) + burst_bytes - 1;
+    endcase
+
+    return (first_byte >= axi4_slave_agent_cfg_h.min_address) &&
+           (last_byte  <= axi4_slave_agent_cfg_h.max_address);
+  endfunction : write_burst_in_range
 
   //--------------------------------------------------------------------------------------------
   // Task: task_memory_write
