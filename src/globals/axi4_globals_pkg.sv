@@ -29,11 +29,34 @@ package axi4_globals_pkg;
 
   //Parameter: NO_OF_MASTERS
   //Used to set number of masters required
+  //  b2b : N masters talk to M slaves through the fabric, 5 by default. Override
+  //        without editing this file: make compile MODE=b2b args=+B2B_MASTERS=2
+  //  other modes : one interface, one master
+`ifdef AXI_MODE_b2b
+  `ifndef B2B_MASTERS
+    `define B2B_MASTERS 5
+  `endif
+  parameter int NO_OF_MASTERS = `B2B_MASTERS;
+`else
   parameter int NO_OF_MASTERS = 1;
+`endif
 
   //Parameter: NO_OF_SLAVES
   //Used to set number of slaves required
+`ifdef AXI_MODE_b2b
+  parameter int NO_OF_SLAVES = 2;
+`else
   parameter int NO_OF_SLAVES = 1;
+`endif
+
+  //Parameter: ID_WIDTH
+  //Width of the transaction id a master drives (local id)
+  parameter int ID_WIDTH = 4;
+
+  //Parameter: EXT_ID_WIDTH
+  //Width of the id on the slave side of the fabric : {master_index, local_id}
+  //Equal to ID_WIDTH when there is only one master
+  parameter int EXT_ID_WIDTH = ID_WIDTH + $clog2(NO_OF_MASTERS);
 
   parameter int MASTER_TRANSACTION_WRITE_ISSUE_COUNT =65;
 
@@ -47,7 +70,12 @@ package axi4_globals_pkg;
 
   //Parameter: DATA_WIDTH
   //Used to set the data width
+  //The fabric cache line is 16 bytes, so b2b mode uses a 32 bit bus
+`ifdef AXI_MODE_b2b
+  parameter int DATA_WIDTH = 32;
+`else
   parameter int DATA_WIDTH =512;
+`endif
 
   //Parameter: SLAVE_MEMORY_SIZE
   //Sets the memory size of the slave in KB
