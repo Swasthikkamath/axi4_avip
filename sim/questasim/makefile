@@ -52,11 +52,12 @@ usage:
 	echo "make compile";
 	echo "";
 	echo "To select which test-package family to compile (edits compile.f in place):";
-	echo "make compile MODE=<b2b|slave|master>   (default: b2b)";
+	echo "make compile MODE=<b2b|slave|master|fabric>   (default: b2b)";
 	echo "";
 	echo "  b2b    - back-to-back master<->slave VIP";
 	echo "  slave  - standalone slave RTL test package only";
 	echo "  master - standalone master RTL test package only";
+	echo "  fabric - N masters <-> interconnect with cache <-> M slaves";
 	echo "";
 	echo "To provide compilation argument:";
 	echo "make compile args=+<macro_name>=<macro_value>";
@@ -91,8 +92,8 @@ all:
 #   - points hvl_top at the matching test package
 select_mode:
 	case "$(MODE)" in \
-	  slave|master|b2b) ;; \
-	  *) echo "ERROR: invalid MODE '$(MODE)'. Use MODE=slave|master|b2b"; exit 1 ;; \
+	  slave|master|b2b|fabric) ;; \
+	  *) echo "ERROR: invalid MODE '$(MODE)'. Use MODE=slave|master|b2b|fabric"; exit 1 ;; \
 	esac
 	echo "Selecting compile MODE = $(MODE) (editing ../axi4_compile.f + hvl_top.sv in place)";
 	sed -i -E '/@MODE=/ { /^\/\// ! s|^|//| }' ../axi4_compile.f
@@ -101,6 +102,7 @@ select_mode:
 	  slave)  pkg=axi4_standalone_slave_test_pkg ;; \
 	  master) pkg=axi4_standalone_master_test_pkg ;; \
 	  b2b)    pkg=axi4_back_to_back_test_pkg ;; \
+	  fabric) pkg=axi4_fabric_test_pkg ;; \
 	esac; \
 	sed -i -E "s|import axi4_[a-z0-9_]*_test_pkg::\*;|import $$pkg::*;|" ../../src/hvl_top/hvl_top.sv
 

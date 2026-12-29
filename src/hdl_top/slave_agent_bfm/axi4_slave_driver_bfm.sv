@@ -10,7 +10,7 @@ import axi4_globals_pkg::*;
 interface axi4_slave_driver_bfm(input                     aclk    , 
                                 input                     aresetn ,
                                 //Write_address_channel
-                                input [3:0]               awid    ,
+                                input [BUS_ID_WIDTH-1:0]               awid    ,
                                 input [ADDRESS_WIDTH-1:0] awaddr  ,
                                 input [7: 0]              awlen   ,
                                 input [2: 0]              awsize  ,
@@ -38,7 +38,7 @@ interface axi4_slave_driver_bfm(input                     aclk    ,
                                 input                      bready ,
 
                                 //Read Address Channel
-                                input [3: 0]                arid    ,
+                                input [BUS_ID_WIDTH-1:0]                arid    ,
                                 input [ADDRESS_WIDTH-1: 0]  araddr  ,
                                 input [7:0]                 arlen   ,
                                 input [2:0]                 arsize  ,
@@ -53,7 +53,7 @@ interface axi4_slave_driver_bfm(input                     aclk    ,
                                 output wire                  arready ,
 
                                 //Read Data Channel
-                                output wire [3:0]                rid    ,
+                                output wire [BUS_ID_WIDTH-1:0]                rid    ,
                                 output wire [DATA_WIDTH-1: 0]    rdata  ,
                                 output wire [1:0]                rresp  ,
                                 output wire                      rlast  ,
@@ -98,7 +98,7 @@ interface axi4_slave_driver_bfm(input                     aclk    ,
 
   // Creating Memories for each signal to store each transaction attributes
 
-  reg [ 3 : 0] mem_awid [2**LENGTH];
+  reg [BUS_ID_WIDTH-1:0] mem_awid [2**LENGTH];
   reg [ ADDRESS_WIDTH-1: 0] mem_waddr [2**LENGTH];
   reg [ 7 : 0] mem_wlen   [2**LENGTH];
   reg [ 2 : 0]             mem_wsize   [2**LENGTH];
@@ -106,7 +106,7 @@ interface axi4_slave_driver_bfm(input                     aclk    ,
   reg [ 3 : 0]             mem_wqos    [2**LENGTH];
   bit                       mem_wlast   [2**LENGTH];
   
-  reg [ 3 : 0]             mem_arid   [2**LENGTH];
+  reg [BUS_ID_WIDTH-1:0]             mem_arid   [2**LENGTH];
   reg [ ADDRESS_WIDTH-1: 0] mem_raddr   [2**LENGTH];
   reg [ 7 : 0]             mem_rlen   [2**LENGTH];
   reg [ 2 : 0]             mem_rsize   [2**LENGTH];

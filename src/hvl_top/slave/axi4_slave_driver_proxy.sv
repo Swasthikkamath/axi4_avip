@@ -284,7 +284,7 @@
             local_slave_data_tx = axiSlaveDataQueue[indexTracker[0]];
             axiSlaveDataQueue.delete(indexTracker[0]);
             `uvm_info(get_type_name(),$sformatf("WRITE_RESPONSE_CHANNEL::Slave driver sending out bid = %0d",local_slave_addr_tx.awid),UVM_MEDIUM)
-            bid_local = local_slave_addr_tx.awid;
+            bid_local = local_slave_addr_tx.awid[ID_WIDTH-1:0];
             if(local_slave_addr_tx.awburst == WRITE_FIXED) begin 
               end_wrap_addr =  local_slave_addr_tx.awaddr + ((2**local_slave_addr_tx.awsize));
             end 
@@ -334,7 +334,7 @@
             local_slave_addr_tx = axiSlaveAddressQueue.pop_front();
             local_slave_data_tx = axiSlaveDataQueue.pop_front();
             `uvm_info(get_type_name(),$sformatf("WRITE_RESPONSE_CHANNEL::Slave driver sending out bid = %0d",local_slave_addr_tx.awid),UVM_MEDIUM)
-            bid_local = local_slave_addr_tx.awid;
+            bid_local = local_slave_addr_tx.awid[ID_WIDTH-1:0];
             if(local_slave_addr_tx.awburst == WRITE_FIXED) begin
               end_wrap_addr =  local_slave_addr_tx.awaddr + ((2**local_slave_addr_tx.awsize));
             end

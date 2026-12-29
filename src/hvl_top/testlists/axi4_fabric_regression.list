@@ -1,0 +1,6 @@
+# Regression list : interconnect fabric tests, compile with MODE=fabric
+
+axi4_fabric_write_test
+axi4_fabric_read_test
+axi4_fabric_write_read_test
+axi4_fabric_write_back_test

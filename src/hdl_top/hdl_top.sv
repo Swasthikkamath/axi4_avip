@@ -47,8 +47,29 @@ module hdl_top;
 
   // Variable : intf
   // axi4 Interface Instantiation
+`ifdef AXI_MODE_fabric
+  // master_if[i] : master agent i <-> interconnect
+  // slave_if[i]  : interconnect   <-> slave agent i
+  axi4_if master_if[NO_OF_MASTERS](.aclk(aclk),
+                                   .aresetn(aresetn));
+  axi4_if slave_if[NO_OF_SLAVES](.aclk(aclk),
+                                 .aresetn(aresetn));
+
+  // Interconnect with address decoder, arbiter and shared cache
+  axi_interconnect_cache #(.NO_OF_MASTERS (NO_OF_MASTERS),
+                           .NO_OF_SLAVES  (NO_OF_SLAVES),
+                           .ADDRESS_WIDTH (ADDRESS_WIDTH),
+                           .DATA_WIDTH    (DATA_WIDTH),
+                           .ID_WIDTH      (ID_WIDTH),
+                           .SLAVE_MEM_SIZE(SLAVE_MEMORY_SIZE))
+    axi_interconnect(.aclk     (aclk),
+                     .aresetn  (aresetn),
+                     .master_if(master_if),
+                     .slave_if (slave_if));
+`else
   axi4_if intf(.aclk(aclk),
                .aresetn(aresetn));
+`endif
 
 
 /* axi_ram #(
@@ -109,6 +130,50 @@ module hdl_top;
   // AXI4  No of Master and Slaves Agent Instantiation
   //-------------------------------------------------------
   genvar i;
+`ifdef AXI_MODE_fabric
+  generate
+  
+    for (i=0; i<NO_OF_MASTERS; i++) begin : axi4_master_agent_bfm
+      axi4_master_agent_bfm #(.MASTER_ID(i)) axi4_master_agent_bfm_h(master_if[i]);
+
+      // The driver BFM leaves its handshake signals undriven until the first transfer.
+      // The fabric needs a known value, so they idle low
+      pulldown (master_if[i].awvalid);
+      pulldown (master_if[i].wvalid);
+      pulldown (master_if[i].bready);
+      pulldown (master_if[i].arvalid);
+      pulldown (master_if[i].rready);
+
+      // Signals that the fabric does not drive towards the master
+      assign master_if[i].buser = '0;
+      assign master_if[i].ruser = '0;
+    end
+  
+
+    for (i=0; i<NO_OF_SLAVES; i++) begin : axi4_slave_agent_bfm
+      axi4_slave_agent_bfm #(.SLAVE_ID(i)) axi4_slave_agent_bfm_h(slave_if[i]);
+
+      pulldown (slave_if[i].awready);
+      pulldown (slave_if[i].wready);
+      pulldown (slave_if[i].bvalid);
+      pulldown (slave_if[i].arready);
+      pulldown (slave_if[i].rvalid);
+
+      // Signals that the fabric does not drive towards the slave
+      assign slave_if[i].awlock   = '0;
+      assign slave_if[i].awprot   = '0;
+      assign slave_if[i].awqos    = '0;
+      assign slave_if[i].awregion = '0;
+      assign slave_if[i].awuser   = '0;
+      assign slave_if[i].wuser    = '0;
+      assign slave_if[i].arlock   = '0;
+      assign slave_if[i].arprot   = '0;
+      assign slave_if[i].arqos    = '0;
+      assign slave_if[i].arregion = '0;
+      assign slave_if[i].aruser   = '0;
+    end
+  endgenerate
+`else
   generate
   
     for (i=0; i<NO_OF_MASTERS; i++) begin : axi4_master_agent_bfm
@@ -122,6 +187,7 @@ module hdl_top;
       defparam axi4_slave_agent_bfm[i].axi4_slave_agent_bfm_h.SLAVE_ID = i;
     end
   endgenerate
+`endif
  
 
 endmodule : hdl_top

@@ -16,6 +16,7 @@ package axi4_globals_pkg;
   //  slave : master drives, slave passive        -> 1, 0
   //  master  : slave responds, master passive       -> 0, 1
   //  b2b    : back-to-back, both agents active      -> 1, 1 (default)
+  //  fabric : N masters <-> interconnect <-> M slaves -> 1, 1
 `ifdef AXI_MODE_slave
   parameter bit MASTER_AGENT_ACTIVE = 1;
   parameter bit SLAVE_AGENT_ACTIVE  = 0;
@@ -29,11 +30,19 @@ package axi4_globals_pkg;
 
   //Parameter: NO_OF_MASTERS
   //Used to set number of masters required
+`ifdef AXI_MODE_fabric
+  parameter int NO_OF_MASTERS = 5;
+`else
   parameter int NO_OF_MASTERS = 1;
+`endif
 
   //Parameter: NO_OF_SLAVES
   //Used to set number of slaves required
+`ifdef AXI_MODE_fabric
+  parameter int NO_OF_SLAVES = 2;
+`else
   parameter int NO_OF_SLAVES = 1;
+`endif
 
   parameter int MASTER_TRANSACTION_WRITE_ISSUE_COUNT =20;
 
@@ -47,15 +56,29 @@ package axi4_globals_pkg;
 
   //Parameter: DATA_WIDTH
   //Used to set the data width
+`ifdef AXI_MODE_fabric
+  parameter int DATA_WIDTH = 32;
+`else
   parameter int DATA_WIDTH =512;
+`endif
 
   //Parameter: SLAVE_MEMORY_SIZE
   //Sets the memory size of the slave in KB
+`ifdef AXI_MODE_fabric
+  //8KB per slave: two 4-way sets worth of tags, so that a line can be evicted by
+  //another line of the same slave
+  parameter int SLAVE_MEMORY_SIZE = 13;
+`else
   parameter int SLAVE_MEMORY_SIZE = 12;
+`endif
 
   //Parameter: SLAVE_MEMORY_GAP
   //Sets the memory gap size of the slave
+`ifdef AXI_MODE_fabric
+  parameter int SLAVE_MEMORY_GAP = 1;
+`else
   parameter int SLAVE_MEMORY_GAP = 2;
+`endif
 
   //Parameter: MEMORY_WIDTH
   //Sets the width it can store in each location
@@ -72,6 +95,15 @@ package axi4_globals_pkg;
   //Variable: LENGTH
   //Indicates the length of the address write and read channels
   parameter int LENGTH = 8;
+
+  //Parameter: ID_WIDTH
+  //Width of the transaction id that a master drives
+  parameter int ID_WIDTH = 4;
+
+  //Parameter: BUS_ID_WIDTH
+  //Width of the id on a slave port. The interconnect prepends the master number,
+  //{master, id}, so it is the same as ID_WIDTH when there is a single master
+  parameter int BUS_ID_WIDTH = ID_WIDTH + $clog2(NO_OF_MASTERS);
 
   //Variable: OUTSTANDING_FIFO_DEPTH
   //Indicates the fifo depth of outstanding transaction
@@ -152,6 +184,9 @@ package axi4_globals_pkg;
     WRITE_MODIFIABLE,
     WRITE_OTHER_ALLOCATE,
     WRITE_ALLOCATE
+`ifdef AXI_MODE_fabric
+    ,WRITE_BACK_ALLOCATE = 4'b1111
+`endif
   } awcache_e;
 
   //Enum: arcache_e
@@ -161,6 +196,9 @@ package axi4_globals_pkg;
     READ_MODIFIABLE,
     READ_OTHER_ALLOCATE,
     READ_ALLOCATE
+`ifdef AXI_MODE_fabric
+    ,READ_BACK_ALLOCATE = 4'b1111
+`endif
   } arcache_e;
 
   //Enum: endian_e
@@ -199,6 +237,9 @@ package axi4_globals_pkg;
   //Enum: awid_e
   //Used to declare the enum type of write address id
   typedef enum bit [15:0] {
+`ifdef AXI_MODE_fabric
+    AWID_[0:127]
+`else
     AWID_0  = 16'd0,
     AWID_1  = 16'd1,
     AWID_2  = 16'd2,
@@ -215,6 +256,7 @@ package axi4_globals_pkg;
     AWID_13 = 16'd13,
     AWID_14 = 16'd14,
     AWID_15 = 16'd15
+`endif
   } awid_e;
 
   //Enum: bid_e
@@ -241,6 +283,9 @@ package axi4_globals_pkg;
   //Enum: arid_e
   //Used to declare the enum type of read address id
   typedef enum bit [15:0] {
+`ifdef AXI_MODE_fabric
+    ARID_[0:127]
+`else
     ARID_0  = 16'd0,
     ARID_1  = 16'd1,
     ARID_2  = 16'd2,
@@ -257,11 +302,15 @@ package axi4_globals_pkg;
     ARID_13 = 16'd13,
     ARID_14 = 16'd14,
     ARID_15 = 16'd15
+`endif
   } arid_e;
 
   //Enum: rid_e
   //Used to declare the enum type of read data/response id
   typedef enum bit [15:0] {
+`ifdef AXI_MODE_fabric
+    RID_[0:127]
+`else
     RID_0  = 16'd0,
     RID_1  = 16'd1,
     RID_2  = 16'd2,
@@ -278,6 +327,7 @@ package axi4_globals_pkg;
     RID_13 = 16'd13,
     RID_14 = 16'd14,
     RID_15 = 16'd15
+`endif
   } rid_e;
 
   //Enum: bresp_e
@@ -339,7 +389,7 @@ package axi4_globals_pkg;
   //This struct datatype consists of all write signals which are used for seq item conversion
   typedef struct {
     //Write Address Channel Signals
-    bit [3:0]               awid;
+    bit [BUS_ID_WIDTH-1:0]               awid;
     bit [ADDRESS_WIDTH-1:0] awaddr;
     bit [7:0]               awlen;
     bit [2:0]               awsize;
@@ -374,7 +424,7 @@ package axi4_globals_pkg;
   //This struct datatype consists of all read signals which are used for seq item conversion
   typedef struct {
     //Read Address Channel Signals
-    bit               [3:0] arid;
+    bit               [BUS_ID_WIDTH-1:0] arid;
     bit [ADDRESS_WIDTH-1:0] araddr;
     bit               [7:0] arlen;
     bit               [2:0] arsize;
@@ -386,7 +436,7 @@ package axi4_globals_pkg;
     bit               [3:0] aruser;
     bit                     arlock;
     //Read Data Channel Signals
-    bit                         [3:0] rid;
+    bit                         [BUS_ID_WIDTH-1:0] rid;
     bit [2**LENGTH:0][DATA_WIDTH-1:0] rdata;
     bit            [2**LENGTH:0][1:0] rresp; 
     bit            [2**LENGTH:0][3:0] ruser;

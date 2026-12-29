@@ -127,6 +127,18 @@ function void axi4_base_test::setup_axi4_master_agent_cfg();
       local_max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range_array[i];
     end
   end
+
+  //Every master can reach every slave through the interconnect, so all of them get the full map
+  foreach(axi4_env_cfg_h.axi4_master_agent_cfg_h[i]) begin
+    for(int j=0; j<NO_OF_SLAVES; j++) begin
+      if(i != j) begin
+        axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_min_addr_range(j,
+          axi4_env_cfg_h.axi4_master_agent_cfg_h[j].master_min_addr_range_array[j]);
+        axi4_env_cfg_h.axi4_master_agent_cfg_h[i].master_max_addr_range(j,
+          axi4_env_cfg_h.axi4_master_agent_cfg_h[j].master_max_addr_range_array[j]);
+      end
+    end
+  end
 endfunction: setup_axi4_master_agent_cfg
 
 //--------------------------------------------------------------------------------------------
@@ -154,6 +166,12 @@ function void axi4_base_test::setup_axi4_slave_agent_cfg();
                                                            master_min_addr_range_array[i];
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].max_address = axi4_env_cfg_h.axi4_master_agent_cfg_h[i].
                                                            master_max_addr_range_array[i];
+`ifdef AXI_MODE_fabric
+    //The slave driver proxy leaves start_wrap_addr at 0 for INCR bursts and expects it inside
+    //[min:max], so a slave that does not start at 0 would answer every write back with SLVERR.
+    //Address decoding is done by the interconnect, the lower limit is not needed here
+    axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].min_address = 0;
+`endif
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].maximum_transactions = 3;
     axi4_env_cfg_h.axi4_slave_agent_cfg_h[i].slave_response_mode = RESP_IN_ORDER;
 

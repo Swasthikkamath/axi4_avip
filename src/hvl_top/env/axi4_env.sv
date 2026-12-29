@@ -27,7 +27,11 @@ class axi4_env extends uvm_env;
 
   //Variable : axi4__scoreboard_h
   //Declaring axi4 scoreboard handle
+`ifdef AXI_MODE_fabric
+  axi4_fabric_scoreboard axi4_scoreboard_h;
+`else
   axi4_scoreboard axi4_scoreboard_h;
+`endif
   
   // Variable: axi4_master_agent_cfg_h;
   // Handle for axi4_master agent configuration
@@ -102,7 +106,11 @@ function void axi4_env::build_phase(uvm_phase phase);
   end
 
   if(axi4_env_cfg_h.has_scoreboard) begin
+`ifdef AXI_MODE_fabric
+    axi4_scoreboard_h=axi4_fabric_scoreboard::type_id::create("axi4_scoreboard_h",this);
+`else
     axi4_scoreboard_h=axi4_scoreboard::type_id::create("axi4_scoreboard_h",this);
+`endif
   end
   
   foreach(axi4_master_agent_h[i]) begin
@@ -127,20 +135,46 @@ function void axi4_env::connect_phase(uvm_phase phase);
   super.connect_phase(phase);
 
   if(axi4_env_cfg_h.has_virtual_seqr) begin
+    axi4_virtual_seqr_h.axi4_master_write_seqr_arr_h = new[axi4_env_cfg_h.no_of_masters];
+    axi4_virtual_seqr_h.axi4_master_read_seqr_arr_h  = new[axi4_env_cfg_h.no_of_masters];
+    axi4_virtual_seqr_h.axi4_slave_write_seqr_arr_h  = new[axi4_env_cfg_h.no_of_slaves];
+    axi4_virtual_seqr_h.axi4_slave_read_seqr_arr_h   = new[axi4_env_cfg_h.no_of_slaves];
     foreach(axi4_master_agent_h[i]) begin
       if(axi4_master_agent_cfg_h[i].is_active==1)begin 
         axi4_virtual_seqr_h.axi4_master_write_seqr_h = axi4_master_agent_h[i].axi4_master_write_seqr_h;
         axi4_virtual_seqr_h.axi4_master_read_seqr_h = axi4_master_agent_h[i].axi4_master_read_seqr_h;
+        axi4_virtual_seqr_h.axi4_master_write_seqr_arr_h[i] = axi4_master_agent_h[i].axi4_master_write_seqr_h;
+        axi4_virtual_seqr_h.axi4_master_read_seqr_arr_h[i]  = axi4_master_agent_h[i].axi4_master_read_seqr_h;
       end 
     end
     foreach(axi4_slave_agent_h[i]) begin
       if(axi4_slave_agent_cfg_h[i].is_active==1)begin 
         axi4_virtual_seqr_h.axi4_slave_write_seqr_h = axi4_slave_agent_h[i].axi4_slave_write_seqr_h;
         axi4_virtual_seqr_h.axi4_slave_read_seqr_h = axi4_slave_agent_h[i].axi4_slave_read_seqr_h; 
+        axi4_virtual_seqr_h.axi4_slave_write_seqr_arr_h[i] = axi4_slave_agent_h[i].axi4_slave_write_seqr_h;
+        axi4_virtual_seqr_h.axi4_slave_read_seqr_arr_h[i]  = axi4_slave_agent_h[i].axi4_slave_read_seqr_h;
       end 
     end
   end
   
+`ifdef AXI_MODE_fabric
+  //The fabric scoreboard has one set of fifos per agent
+  foreach(axi4_master_agent_h[i]) begin
+    axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_read_address_analysis_port.connect(axi4_scoreboard_h.axi4_master_read_address_analysis_fifo[i].analysis_export);
+    axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_read_data_analysis_port.connect(axi4_scoreboard_h.axi4_master_read_data_analysis_fifo[i].analysis_export);
+    axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_write_address_analysis_port.connect(axi4_scoreboard_h.axi4_master_write_address_analysis_fifo[i].analysis_export);
+    axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_write_data_analysis_port.connect(axi4_scoreboard_h.axi4_master_write_data_analysis_fifo[i].analysis_export);
+    axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_write_response_analysis_port.connect(axi4_scoreboard_h.axi4_master_write_response_analysis_fifo[i].analysis_export);
+  end
+
+  foreach(axi4_slave_agent_h[i]) begin
+    axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_write_address_analysis_port.connect(axi4_scoreboard_h.axi4_slave_write_address_analysis_fifo[i].analysis_export);
+    axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_write_data_analysis_port.connect(axi4_scoreboard_h.axi4_slave_write_data_analysis_fifo[i].analysis_export);
+    axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_write_response_analysis_port.connect(axi4_scoreboard_h.axi4_slave_write_response_analysis_fifo[i].analysis_export);
+    axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_read_address_analysis_port.connect(axi4_scoreboard_h.axi4_slave_read_address_analysis_fifo[i].analysis_export);
+    axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_read_data_analysis_port.connect(axi4_scoreboard_h.axi4_slave_read_data_analysis_fifo[i].analysis_export);
+  end 
+`else
   foreach(axi4_master_agent_h[i]) begin
     axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_read_address_analysis_port.connect(axi4_scoreboard_h.axi4_master_read_address_analysis_fifo);
     axi4_master_agent_h[i].axi4_master_mon_proxy_h.axi4_master_read_data_analysis_port.connect(axi4_scoreboard_h.axi4_master_read_data_analysis_fifo.analysis_export);
@@ -156,6 +190,7 @@ function void axi4_env::connect_phase(uvm_phase phase);
     axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_read_address_analysis_port.connect(axi4_scoreboard_h.axi4_slave_read_address_analysis_fifo);
     axi4_slave_agent_h[i].axi4_slave_mon_proxy_h.axi4_slave_read_data_analysis_port.connect(axi4_scoreboard_h.axi4_slave_read_data_analysis_fifo.analysis_export);
   end 
+`endif
   axi4_scoreboard_h.axi4_env_cfg_h = axi4_env_cfg_h;
 endfunction : connect_phase
 

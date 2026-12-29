@@ -11,7 +11,7 @@ import axi4_globals_pkg::*;
 interface axi4_if(input aclk, input aresetn);
 
   //Write_address_channel
-  wire logic     [3: 0] awid     ;
+  wire logic     [BUS_ID_WIDTH-1: 0] awid     ;
   wire logic     [ADDRESS_WIDTH-1: 0] awaddr ;
   wire logic     [7: 0] awlen     ;
   wire logic     [2: 0] awsize    ;
@@ -38,7 +38,7 @@ interface axi4_if(input aclk, input aresetn);
   wire logic            bvalid    ;
   wire logic            bready    ;
   //Read Address Channel
-  wire logic     [3: 0] arid     ;
+  wire logic     [BUS_ID_WIDTH-1: 0] arid     ;
   wire logic     [ADDRESS_WIDTH-1:0] araddr  ;
   wire logic     [7:0] arlen      ;
   wire logic     [2:0] arsize     ;
@@ -52,7 +52,7 @@ interface axi4_if(input aclk, input aresetn);
   wire logic           arvalid    ;
   wire logic           arready    ;
   //Read Data Channel
-  wire logic     [3: 0] rid      ;
+  wire logic     [BUS_ID_WIDTH-1: 0] rid      ;
   wire logic     [DATA_WIDTH-1: 0] rdata     ;
   wire logic     [1:0] rresp      ;
   wire logic           rlast      ;

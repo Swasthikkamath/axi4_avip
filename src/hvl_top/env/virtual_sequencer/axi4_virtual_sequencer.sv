@@ -24,6 +24,14 @@ class axi4_virtual_sequencer extends uvm_sequencer#(uvm_sequence_item);
   // Declaring slave read sequencer handle
   axi4_slave_read_sequencer axi4_slave_read_seqr_h;
 
+  // Variables: *_seqr_arr_h
+  // Sequencer handles of every master and slave agent, indexed by the agent number.
+  // The handles above point to a single agent, they are used by the 1 to 1 sequences
+  axi4_master_write_sequencer axi4_master_write_seqr_arr_h[];
+  axi4_master_read_sequencer  axi4_master_read_seqr_arr_h[];
+  axi4_slave_write_sequencer  axi4_slave_write_seqr_arr_h[];
+  axi4_slave_read_sequencer   axi4_slave_read_seqr_arr_h[];
+
   //-------------------------------------------------------
   // Externally defined Tasks and Functions
   //-------------------------------------------------------

@@ -20,6 +20,9 @@ package axi4_master_seq_pkg;
   // Importing the required packages
   //-------------------------------------------------------
   `include "axi4_master_base_seq.sv"
+`ifdef AXI_MODE_fabric
+  `include "axi4_fabric_master_seq.sv"
+`endif
 
 endpackage : axi4_master_seq_pkg
 

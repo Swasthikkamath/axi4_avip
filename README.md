@@ -36,12 +36,13 @@ git clone git@github.com:mbits-mirafra/axi4_avip.git
 
 # Test Packages and Mode Selection
 
-The testbench is organised into three independent **test-package families** that share a common base test (`axi4_test_base_pkg`). Exactly one family is compiled at a time, chosen with the `MODE` switch at compile time based on what you are verifying:
+The testbench is organised into four independent **test-package families** that share a common base test (`axi4_test_base_pkg`). Exactly one family is compiled at a time, chosen with the `MODE` switch at compile time based on what you are verifying:
 
 | MODE | Test package | DUT / role | When to use |
 |------|--------------|-----------|-------------|
 | `b2b` (default) | `axi4_back_to_back_test_pkg` | Active master &harr; active slave VIP | Full protocol verification with both agents active — write/read, non-outstanding & outstanding, in-order & out-of-order responses, across all data widths and burst types |
 | `slave` | `axi4_standalone_slave_test_pkg` | Slave RTL as DUT (master active) | Verifying a **slave** DUT: the AVIP master generates transaction across all widths, burst and response types while the slave rtl respondes |
+| `fabric` | `axi4_fabric_test_pkg` | 5 active masters &harr; interconnect with shared cache &harr; 2 active slaves | Verifying the interconnect fabric: decoding, arbitration, id extension, cache refill and write back, checked by `axi4_fabric_scoreboard` |
 | `master` | `axi4_standalone_master_test_pkg` | Master RTL as DUT (slave active) | Verifying a **master** DUT: the dut master drives the transfers while the slave avip stays active |
 
 Each family has its own regression testlist under `src/hvl_top/testlists/`:
@@ -49,11 +50,12 @@ Each family has its own regression testlist under `src/hvl_top/testlists/`:
 - `axi4_back_to_back_regression.list`
 - `axi4_standalone_slave_regression.list`
 - `axi4_standalone_master_regression.list`
+- `axi4_fabric_regression.list`
 
 Select the mode when compiling (the base test package and shared components are always built; only the selected family's test and virtual-sequence packages are enabled, toggled in place in `sim/axi4_compile.f` via `//@MODE=` markers):
 
 ```
-make compile MODE=<b2b|slave|master>      # default: b2b
+make compile MODE=<b2b|slave|master|fabric>      # default: b2b
 ```
 
 # Running the test
@@ -64,7 +66,7 @@ make compile MODE=<b2b|slave|master>      # default: b2b
 cd axi4_avip/sim/questasim
 
 # Compilation (select the test-package family):  
-make compile MODE=<b2b|slave|master>      # default: b2b
+make compile MODE=<b2b|slave|master|fabric>      # default: b2b
 
 # Simulation:
 make simulate test=<test_name> uvm_verbosity=<VERBOSITY_LEVEL>
@@ -82,7 +84,7 @@ vsim -view <test_name>/waveform.wlf &
 ex: vsim -view axi4_back_to_back_write_read_test/waveform.wlf &
 
 # Regression:
-make regression testlist_name=<regression_testlist_name.list> MODE=<b2b|slave|master>
+make regression testlist_name=<regression_testlist_name.list> MODE=<b2b|slave|master|fabric>
 ex: make regression testlist_name=axi4_back_to_back_regression.list MODE=b2b
 
 # Coverage: 
