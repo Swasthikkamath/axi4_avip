@@ -112,6 +112,7 @@ typedef struct {
 
    // ---------------- Writeback FSM ----------------
    bit needs_writeback;
+   int wb_slave;     // slave that owns the victim line, can differ from slave
    bit wb_done;
    bit wb_error;
    bit[1:0] resp_code;
@@ -134,14 +135,21 @@ typedef struct {
   int  active_r_mshr[NO_OF_SLAVES];
   bit  active_r_valid[NO_OF_SLAVES];
 
-  // Write ownership locking
-  bit scb_write_locked;
-  int scb_write_owner;
-  int scb_write_owner_set;
-  int scb_write_owner_way;
-  bit scb_write_owner_is_hit;
-  bit [ADDRESS_WIDTH-1:0] scb_write_line;
-  int scb_write_owner_beat;
+  // Writeback in progress per slave : MSHR whose victim address was seen on AW
+  int  scb_wb_mshr[NO_OF_SLAVES];
+
+  // Write hit in progress per slave port. A slave port has one write outstanding,
+  // but two ports, also of the same master, can be in a write hit together.
+  typedef struct {
+    bit valid;
+    int master;
+    int set;
+    int way;
+    int beat;
+    bit [ADDRESS_WIDTH-1:0] start_addr;   // address of the first word written
+  } scb_wr_hit_t;
+
+  scb_wr_hit_t scb_wr_hit[NO_OF_SLAVES];
 
   //Performance counter tracking
   bit wr_hit_counted[NO_OF_MASTERS];
@@ -184,13 +192,16 @@ typedef struct {
   // ROUND-ROBIN ARBITRATION TRACKING
   //=============================================================================
   
-  int rr_write_next_master[int];
-  int rr_write_pending_cnt[int][int];
+  // Highest QoS first, round robin from the last granted master between equal QoS
   int rr_write_last_granted[int];
-  
-  int rr_read_next_master[int];
-  int rr_read_pending_cnt[int][int];
   int rr_read_last_granted[int];
+
+  virtual axi4_fabric_arb_if arb_vif;
+
+  // Slaves of the outstanding transactions, [master][id], oldest first.
+  // Responses with the same ID come back in this order.
+  int wr_resp_order[int][int][$];
+  int rd_resp_order[int][int][$];
 
   event slave_write_addr_granted[int];
   event slave_read_addr_granted[int];
@@ -397,7 +408,8 @@ typedef struct {
   
   extern virtual function void l3_handle_write_data(
     input int master_id,
-    input axi4_master_tx m_tx
+    input axi4_master_tx m_tx,
+    input int slave_idx
   );
   
     extern virtual function bit[ADDRESS_WIDTH-1:0] get_line_base_addr(
@@ -427,8 +439,16 @@ typedef struct {
   extern virtual function void ref_model_read(axi4_master_tx m_tx, int slave_idx);
   
   // Arbitration checking
-  extern virtual function void check_write_rr_arbitration(int slave_id, int granted_master);
-  extern virtual function void check_read_rr_arbitration(int slave_id, int granted_master);
+  extern virtual task monitor_arbitration();
+  extern virtual function int expected_grant(int slave_id, int last_granted,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
+  extern virtual function void check_write_rr_arbitration(int slave_id, int granted_master,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
+  extern virtual function void check_read_rr_arbitration(int slave_id, int granted_master,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
   
   // AXI cache policy decoder
   extern virtual function axi_cache_policy_s axi_decode_cache_policy(
@@ -534,15 +554,8 @@ function void axi4_scoreboard::build_phase(uvm_phase phase);
   
   // Initialize Round-Robin tracking
   for(int s = 0; s < NO_OF_SLAVES; s++) begin
-    rr_write_next_master[s] = 0;
     rr_write_last_granted[s] = -1;
-    rr_read_next_master[s] = 0;
     rr_read_last_granted[s] = -1;
-    
-    for(int m = 0; m < NO_OF_MASTERS; m++) begin
-      rr_write_pending_cnt[s][m] = 0;
-      rr_read_pending_cnt[s][m] = 0;
-    end
   end
 
 begin
@@ -673,12 +686,10 @@ function void axi4_scoreboard::init_l3_cache_model();
   end
 
   // Initialize write ownership (FIX ISSUE #5)
-  scb_write_locked = 0;
-  scb_write_owner  = -1;
-  scb_write_owner_set = -1;
-  scb_write_owner_way = -1;
-  scb_write_owner_is_hit = 0;
-  scb_write_owner_beat = 0; 
+  for(int s = 0; s < NO_OF_SLAVES; s++) begin
+    scb_wr_hit[s] = '{default:0};
+    scb_wb_mshr[s] = -1;
+  end
 
   // Initialize R-channel tracking (FIX ISSUE #2)
   for(int s = 0; s < NO_OF_SLAVES; s++) begin
@@ -813,15 +824,14 @@ function bit axi4_scoreboard::l3_cache_lookup(
        l3_cache[index][w].tag   == tag) begin
 
       // FIX ISSUE #5: Block read hit if write-locked on same line
-      if(scb_write_locked && 
-         scb_write_owner_is_hit &&
-         scb_write_owner_set == index &&
-         scb_write_owner_way == w) begin
-        `uvm_info("L3_LOOKUP_BLOCK", 
-          $sformatf("Blocked read hit - write locked: idx=%0d way=%0d owner=M%0d", 
-                    index, w, scb_write_owner), 
-          UVM_HIGH)
-        return 0; // Treat as miss to match RTL behavior
+      for(int s = 0; s < NO_OF_SLAVES; s++) begin
+        if(scb_wr_hit[s].valid && scb_wr_hit[s].set == index && scb_wr_hit[s].way == w) begin
+          `uvm_info("L3_LOOKUP_BLOCK",
+            $sformatf("Blocked hit - write in progress: idx=%0d way=%0d owner=M%0d",
+                      index, w, scb_wr_hit[s].master),
+            UVM_HIGH)
+          return 0;
+        end
       end
 
       hit_way = w;
@@ -1114,10 +1124,14 @@ function int axi4_scoreboard::scb_allocate_mshr(
       scb_mshr[i].start_word = int'(offset) / AXI_DATA_BYTES;
       scb_mshr[i].start_byte = int'(offset);
 
-      if(scb_mshr[i].needs_writeback)begin
-  scb_mshr[i].wb_addr = {l3_cache[index][way].tag, index[L3_INDEX_BITS-1:0], {L3_OFFSET_BITS{1'b0}}};
-  l3_writeback_to_memory(index, way, slave);   // FIX: pass new-request's slave
-end
+      // The victim goes back to the slave that owns it, not to the slave of the
+      // request that evicts it
+      scb_mshr[i].wb_slave = -1;
+      if(scb_mshr[i].needs_writeback) begin
+        scb_mshr[i].wb_addr  = {l3_cache[index][way].tag, index[L3_INDEX_BITS-1:0], {L3_OFFSET_BITS{1'b0}}};
+        scb_mshr[i].wb_slave = get_slave_index(scb_mshr[i].wb_addr);
+        l3_writeback_to_memory(index, way, scb_mshr[i].wb_slave);
+      end
         
       l3_set_line_state(index, way, L3_FILLING);
       l3_cache[index][way].tag = tag; 
@@ -1311,7 +1325,8 @@ function void axi4_scoreboard::scb_release_mshr(
 
    // Release slave refill ownership
     s = scb_mshr[i].slave;
-   if(s >= 0 && s < NO_OF_SLAVES) begin
+   // Only when this MSHR still owns it, the next refill can already have started
+   if(s >= 0 && s < NO_OF_SLAVES && active_r_mshr[s] == i) begin
       active_r_valid[s] = 0;
       active_r_mshr[s]  = -1;
    end
@@ -1452,12 +1467,12 @@ function void axi4_scoreboard::l3_handle_write_request(
   //--------------------------------------------
   if(l3_cache_lookup(m_tx.awaddr, policy, hit_way, state)) begin
 
-    scb_write_locked       = 1;
-    scb_write_owner        = master_id;
-    scb_write_owner_set    = index;
-    scb_write_owner_way    = hit_way;
-    scb_write_owner_is_hit = 1;
-    scb_write_owner_beat   = 0;
+    scb_wr_hit[slave_idx].valid      = 1;
+    scb_wr_hit[slave_idx].master     = master_id;
+    scb_wr_hit[slave_idx].set        = index;
+    scb_wr_hit[slave_idx].way        = hit_way;
+    scb_wr_hit[slave_idx].beat       = 0;
+    scb_wr_hit[slave_idx].start_addr = (m_tx.awaddr / (DATA_WIDTH/8)) * (DATA_WIDTH/8);
 
     l3_write_hits_per_master[master_id]++;
     l3_total_write_hits++;
@@ -1503,7 +1518,8 @@ endfunction
     
 function void axi4_scoreboard::l3_handle_write_data(
   input int master_id,
-  input axi4_master_tx m_tx
+  input axi4_master_tx m_tx,
+  input int slave_idx
 );
   //--------------------------------------------
   // 1. WRITE MISS → BUFFER IN MSHR
@@ -1513,6 +1529,8 @@ function void axi4_scoreboard::l3_handle_write_data(
        scb_mshr[i].is_write &&
        scb_mshr[i].master == master_id &&
        scb_mshr[i].txn_id == m_tx.awid &&
+       scb_mshr[i].slave == slave_idx &&
+       !scb_mshr[i].wlast_seen &&
        !scb_mshr[i].done) begin
 
       int b = scb_mshr[i].wbeat_count;
@@ -1543,21 +1561,22 @@ function void axi4_scoreboard::l3_handle_write_data(
   //--------------------------------------------
   // 2. WRITE HIT → MERGE INTO CACHE
   //--------------------------------------------
-  if(scb_write_locked && scb_write_owner == master_id) begin
+  if(scb_wr_hit[slave_idx].valid && scb_wr_hit[slave_idx].master == master_id) begin
     int line_offset;
-    int set = scb_write_owner_set;
-    int way = scb_write_owner_way;
+    int set  = scb_wr_hit[slave_idx].set;
+    int way  = scb_wr_hit[slave_idx].way;
+    int beat = scb_wr_hit[slave_idx].beat;
     longint temp_addr = m_tx.awaddr;
 
     $display("[SCB_WR_HIT_MERGE_START] time=%0t master=%0d set=%0d way=%0d addr=0x%0h", $time, master_id, set, way, m_tx.awaddr);
-    line_offset = (scb_write_line + scb_write_owner_beat * (DATA_WIDTH/8)) % L3_CACHE_LINE_SIZE_BYTES;
+    line_offset = int'((scb_wr_hit[slave_idx].start_addr + beat * (DATA_WIDTH/8)) % L3_CACHE_LINE_SIZE_BYTES);
     
     for(int b = 0; b < (DATA_WIDTH/8); b++) begin
       if(m_tx.wstrb[0][b]) begin
         l3_cache[set][way].data[line_offset+b]=m_tx.wdata[0][8*b +: 8];
         end
       end
-      $display("[SCB_WR_HIT_WORD] time=%0t master=%0d beat=%0d line_word_offset=%0d wdata=0x%0h wstrb=0x%0h",$time, master_id, scb_write_owner_beat, line_offset, m_tx.wdata[0], m_tx.wstrb[0]);
+      $display("[SCB_WR_HIT_WORD] time=%0t master=%0d beat=%0d line_word_offset=%0d wdata=0x%0h wstrb=0x%0h",$time, master_id, beat, line_offset, m_tx.wdata[0], m_tx.wstrb[0]);
       // ------------------------------------------------------------------
       // NEW: WRITE-HIT DATA MATCH/MISMATCH — verify the byte just merged
       // into l3_cache[][] equals the exact wdata/wstrb byte the master
@@ -1574,17 +1593,17 @@ function void axi4_scoreboard::l3_handle_write_data(
           if(expected_byte !== merged_byte) begin
             `uvm_error("WR_HIT_DATA_MISMATCH",
               $sformatf("master=%0d set=%0d way=%0d beat=%0d line_offset=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h",
-                        master_id, set, way, scb_write_owner_beat, line_offset, lane, expected_byte, merged_byte))
+                        master_id, set, way, beat, line_offset, lane, expected_byte, merged_byte))
           end
           else begin
             `uvm_info("WR_HIT_DATA_MATCH",
               $sformatf("master=%0d set=%0d way=%0d beat=%0d line_offset=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h — MATCH",
-                        master_id, set, way, scb_write_owner_beat, line_offset, lane, expected_byte, merged_byte),
+                        master_id, set, way, beat, line_offset, lane, expected_byte, merged_byte),
               UVM_HIGH)
           end
         end
       end
-    scb_write_owner_beat++;
+    scb_wr_hit[slave_idx].beat++;
     
     if(m_tx.wlast) begin 
      l3_set_line_state(set, way, L3_DIRTY);
@@ -1593,11 +1612,7 @@ function void axi4_scoreboard::l3_handle_write_data(
     //--------------------------------------------
     // RELEASE LOCK
     //--------------------------------------------
-    scb_write_locked       = 0;
-    scb_write_owner        = -1;
-    scb_write_owner_set    = -1;
-    scb_write_owner_way    = -1;
-    scb_write_owner_is_hit = 0;
+    scb_wr_hit[slave_idx].valid = 0;
   end
 end
 
@@ -1628,98 +1643,123 @@ function int axi4_scoreboard::get_slave_index(logic[ADDRESS_WIDTH-1:0] addr);
 endfunction : get_slave_index
 
 //=============================================================================
-// Function: check_write_rr_arbitration
+// Function: expected_grant
+// Master the fabric has to grant : highest QoS, then round robin from the master
+// after the last granted one. Returns -1 when no master requests this slave.
 //=============================================================================
-function void axi4_scoreboard::check_write_rr_arbitration(int slave_id, int granted_master);
+function int axi4_scoreboard::expected_grant(int slave_id, int last_granted,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
+  int highest_qos = -1;
+
+  for(int m = 0; m < NO_OF_MASTERS; m++) begin
+    if(req_valid[m] && get_slave_index(req_addr[m]) == slave_id && int'(req_qos[m]) > highest_qos)
+      highest_qos = int'(req_qos[m]);
+  end
+
+  if(highest_qos == -1)
+    return -1;
+
+  for(int i = 1; i <= NO_OF_MASTERS; i++) begin
+    int m = (last_granted + i) % NO_OF_MASTERS;
+    if(req_valid[m] && get_slave_index(req_addr[m]) == slave_id && int'(req_qos[m]) == highest_qos)
+      return m;
+  end
+
+  return -1;
+endfunction : expected_grant
+
+//=============================================================================
+// Function: check_write_rr_arbitration
+// Called once per grant, with the requests the arbiter saw when it decided
+//=============================================================================
+function void axi4_scoreboard::check_write_rr_arbitration(int slave_id, int granted_master,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
   int expected_master;
-  int search_count;
-  bit found_pending;
-  
+
   rr_write_grants++;
-  
-  search_count = 0;
-  found_pending = 0;
-  expected_master = rr_write_next_master[slave_id];
-  
-  while(search_count < NO_OF_MASTERS) begin
-    if(rr_write_pending_cnt[slave_id][expected_master] > 0) begin
-      found_pending = 1;
-      break;
-    end
-    expected_master = (expected_master + 1) % NO_OF_MASTERS;
-    search_count++;
-  end
-  
-  if(!found_pending) begin
-    `uvm_info("RR_WRITE_NO_CONTENTION", 
-              $sformatf("Slave[%0d]: No contention, granted to Master[%0d]", slave_id, granted_master), 
-              UVM_HIGH)
-    rr_write_last_granted[slave_id] = granted_master;
-    return;
-  end
-  
+  expected_master = expected_grant(slave_id, rr_write_last_granted[slave_id], req_valid, req_addr, req_qos);
+
   if(granted_master != expected_master) begin
     `uvm_error("RR_WRITE_VIOLATION",
-              $sformatf("Slave[%0d] Write RR Arbitration Violation: Expected M%0d, Granted M%0d",
-                       slave_id, expected_master, granted_master))
+              $sformatf("Slave[%0d] Write Arbitration Violation: Expected M%0d, Granted M%0d, last granted M%0d, valid=%0b qos=%0h",
+                       slave_id, expected_master, granted_master, rr_write_last_granted[slave_id], req_valid, req_qos))
     rr_write_violations++;
   end
-  
-  rr_write_next_master[slave_id] = (granted_master + 1) % NO_OF_MASTERS;
+
   rr_write_last_granted[slave_id] = granted_master;
-  
-  if(rr_write_pending_cnt[slave_id][granted_master] > 0) begin
-    rr_write_pending_cnt[slave_id][granted_master]--;
-  end
-  
 endfunction : check_write_rr_arbitration
 
 //=============================================================================
 // Function: check_read_rr_arbitration
+// Called once per grant, with the requests the arbiter saw when it decided
 //=============================================================================
-function void axi4_scoreboard::check_read_rr_arbitration(int slave_id, int granted_master);
+function void axi4_scoreboard::check_read_rr_arbitration(int slave_id, int granted_master,
+    bit [NO_OF_MASTERS-1:0] req_valid, bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] req_addr,
+    bit [NO_OF_MASTERS-1:0][3:0] req_qos);
   int expected_master;
-  int search_count;
-  bit found_pending;
-  
+
   rr_read_grants++;
-  
-  search_count = 0;
-  found_pending = 0;
-  expected_master = rr_read_next_master[slave_id];
-  
-  while(search_count < NO_OF_MASTERS) begin
-    if(rr_read_pending_cnt[slave_id][expected_master] > 0) begin
-      found_pending = 1;
-      break;
-    end
-    expected_master = (expected_master + 1) % NO_OF_MASTERS;
-    search_count++;
-  end
-  
-  if(!found_pending) begin
-    `uvm_info("RR_READ_NO_CONTENTION", 
-              $sformatf("Slave[%0d]: No contention, granted to Master[%0d]", slave_id, granted_master), 
-              UVM_HIGH)
-    rr_read_last_granted[slave_id] = granted_master;
-    return;
-  end
-  
+  expected_master = expected_grant(slave_id, rr_read_last_granted[slave_id], req_valid, req_addr, req_qos);
+
   if(granted_master != expected_master) begin
     `uvm_error("RR_READ_VIOLATION",
-              $sformatf("Slave[%0d] Read RR Arbitration Violation: Expected M%0d, Granted M%0d",
-                       slave_id, expected_master, granted_master))
+              $sformatf("Slave[%0d] Read Arbitration Violation: Expected M%0d, Granted M%0d, last granted M%0d, valid=%0b qos=%0h",
+                       slave_id, expected_master, granted_master, rr_read_last_granted[slave_id], req_valid, req_qos))
     rr_read_violations++;
   end
-  
-  rr_read_next_master[slave_id] = (granted_master + 1) % NO_OF_MASTERS;
+
   rr_read_last_granted[slave_id] = granted_master;
-  
-  if(rr_read_pending_cnt[slave_id][granted_master] > 0) begin
-    rr_read_pending_cnt[slave_id][granted_master]--;
-  end
-  
 endfunction : check_read_rr_arbitration
+
+//=============================================================================
+// Task: monitor_arbitration
+// A grant is visible one clock after the arbiter took the decision, so it is
+// checked against the requests sampled at the previous clock.
+//=============================================================================
+task axi4_scoreboard::monitor_arbitration();
+  bit [NO_OF_MASTERS-1:0]                    awvalid, arvalid;
+  bit [NO_OF_MASTERS-1:0][ADDRESS_WIDTH-1:0] awaddr, araddr;
+  bit [NO_OF_MASTERS-1:0][3:0]               awqos, arqos;
+  bit [NO_OF_SLAVES-1:0]                     wr_granted, rd_granted;
+
+  if(!uvm_config_db#(virtual axi4_fabric_arb_if)::get(this, "", "axi4_fabric_arb_if", arb_vif)) begin
+    `uvm_fatal("FATAL_ARB_IF", "Couldn't get axi4_fabric_arb_if from config_db")
+  end
+
+  forever begin
+    @(arb_vif.arbCb);
+
+    if(arb_vif.arbCb.aresetn !== 1'b1) begin
+      awvalid    = '0;
+      arvalid    = '0;
+      wr_granted = '0;
+      rd_granted = '0;
+      for(int s = 0; s < NO_OF_SLAVES; s++) begin
+        rr_write_last_granted[s] = -1;
+        rr_read_last_granted[s]  = -1;
+      end
+      continue;
+    end
+
+    for(int s = 0; s < NO_OF_SLAVES; s++) begin
+      if(arb_vif.arbCb.wr_grant_valid[s] && !wr_granted[s])
+        check_write_rr_arbitration(s, int'(arb_vif.arbCb.wr_grant_master[s]), awvalid, awaddr, awqos);
+      if(arb_vif.arbCb.rd_grant_valid[s] && !rd_granted[s])
+        check_read_rr_arbitration(s, int'(arb_vif.arbCb.rd_grant_master[s]), arvalid, araddr, arqos);
+    end
+
+    wr_granted = arb_vif.arbCb.wr_grant_valid;
+    rd_granted = arb_vif.arbCb.rd_grant_valid;
+    awvalid    = arb_vif.arbCb.awvalid;
+    awaddr     = arb_vif.arbCb.awaddr;
+    awqos      = arb_vif.arbCb.awqos;
+    arvalid    = arb_vif.arbCb.arvalid;
+    araddr     = arb_vif.arbCb.araddr;
+    arqos      = arb_vif.arbCb.arqos;
+  end
+endtask : monitor_arbitration
 
 //=============================================================================
 // Function: ref_model_write
@@ -1872,6 +1912,11 @@ endfunction : ref_model_read
 //=============================================================================
 task axi4_scoreboard::run_phase(uvm_phase phase);
   super.run_phase(phase);
+
+  // Arbitration check, on every grant of the fabric
+  fork
+    monitor_arbitration();
+  join_none
   
 //===========================================================================
 // WRITE ADDRESS PATH - Master Side
@@ -1916,16 +1961,16 @@ foreach(axi4_master_write_address_analysis_fifo[i]) begin
 
       //=========================================================
       // 3. L3 CACHE LOOKUP — SINGLE CALL
-      //    HIT  → scb_write_locked=1, scb_write_owner=m_idx
+      //    HIT  → scb_wr_hit[s_idx] valid, owned by m_idx
       //    MISS → MSHR allocated (is_write=1)
       //    ref_model_write must NOT call this again.
       //=========================================================
       l3_handle_write_request(m_idx, m_write_addr_tx, s_idx);
 
       //=========================================================
-      // 4. ARBITRATION COUNTER
+      // 4. RESPONSE ORDER : same ID responses come back in AW order
       //=========================================================
-      rr_write_pending_cnt[s_idx][m_idx]++;
+      wr_resp_order[m_idx][int'(m_write_addr_tx.awid)].push_back(s_idx);
 
       //=========================================================
       // 5. PUSH PENDING TRANSACTION
@@ -1982,14 +2027,14 @@ foreach(axi4_slave_write_address_analysis_fifo[i]) begin
 
       //=================================================================
       // 2. FIND MATCHING WRITEBACK MSHR
-      //    valid && needs_writeback && !wb_done && slave==s_idx
+      //    valid && needs_writeback && !wb_done && wb_slave==s_idx
       //=================================================================
       for(int wb_idx = 0; wb_idx < MAX_MSHR; wb_idx++) begin
-        $display("[SCB_WB_MSHR_CHECK] time=%0t S[%0d] MSHR[%0d] valid=%0b needs_wb=%0b wb_done=%0b slave=%0d",$time, s_idx, wb_idx,scb_mshr[wb_idx].valid,scb_mshr[wb_idx].needs_writeback,scb_mshr[wb_idx].wb_done,scb_mshr[wb_idx].slave);
+        $display("[SCB_WB_MSHR_CHECK] time=%0t S[%0d] MSHR[%0d] valid=%0b needs_wb=%0b wb_done=%0b slave=%0d",$time, s_idx, wb_idx,scb_mshr[wb_idx].valid,scb_mshr[wb_idx].needs_writeback,scb_mshr[wb_idx].wb_done,scb_mshr[wb_idx].wb_slave);
         if(scb_mshr[wb_idx].valid          &&
            scb_mshr[wb_idx].needs_writeback &&
            !scb_mshr[wb_idx].wb_done        &&
-           scb_mshr[wb_idx].slave == s_idx) begin
+           scb_mshr[wb_idx].wb_slave == s_idx) begin
            bit [ADDRESS_WIDTH-1:0] expected_wb_addr;
           $display("[SCB_WB_ADDR_COMPARE] time=%0t S[%0d] MSHR[%0d] wb_addr=0x%0h actual_awaddr=0x%0h match=%0b",$time, s_idx, wb_idx,scb_mshr[wb_idx].wb_addr,s_write_addr_tx.awaddr,(scb_mshr[wb_idx].wb_addr == s_write_addr_tx.awaddr));
           
@@ -2010,6 +2055,7 @@ foreach(axi4_slave_write_address_analysis_fifo[i]) begin
             //===========================================================
             // 5. UNBLOCK SLAVE WDATA PATH
             //===========================================================
+            scb_wb_mshr[s_idx] = wb_idx;
             ->slave_write_addr_granted[s_idx];
 
             found = 1;
@@ -2090,7 +2136,7 @@ foreach(axi4_master_write_data_analysis_fifo[i]) begin
         end
       end
 
-      l3_handle_write_data(m_idx, m_write_data_tx);
+      l3_handle_write_data(m_idx, m_write_data_tx, s_idx);
 
       //=================================================================
       // 6. ON WLAST: MARK COMPLETE, POP AW QUEUE
@@ -2150,15 +2196,11 @@ foreach(axi4_slave_write_data_analysis_fifo[i]) begin
       // 3. FIND ACTIVE WRITEBACK MSHR FOR THIS SLAVE
       //    At most one active writeback per slave at any time.
       //=================================================================
-      for(int wb_idx = 0; wb_idx < MAX_MSHR; wb_idx++) begin
-        if(scb_mshr[wb_idx].valid          &&
-           scb_mshr[wb_idx].needs_writeback &&
-           !scb_mshr[wb_idx].wb_done        &&
-           scb_mshr[wb_idx].slave == s_idx) begin
-          found       = 1;
-          wb_mshr_idx = wb_idx;
-          break;
-        end
+      wb_mshr_idx = scb_wb_mshr[s_idx];
+      if(wb_mshr_idx != -1) begin
+        found = scb_mshr[wb_mshr_idx].valid           &&
+                scb_mshr[wb_mshr_idx].needs_writeback &&
+                !scb_mshr[wb_mshr_idx].wb_done;
       end
 
       if(!found) begin
@@ -2270,17 +2312,12 @@ foreach(axi4_master_write_response_analysis_fifo[i]) begin
 
 
       //=================================================================
-      // 1. Find which slave queue this BID belongs to
+      // 1. Slave of the oldest outstanding write with this BID
       //=================================================================
       begin : FIND_SLAVE
-        for(int s = 0; s < NO_OF_SLAVES; s++) begin
-          if(pending_write_txns[s][m_idx].exists(int'(m_write_resp_tx.bid))) begin
-            if(pending_write_txns[s][m_idx][m_write_resp_tx.bid].size() > 0) begin
-              s_idx = s;
-              break;
-            end
-          end
-        end
+        if(wr_resp_order[m_idx].exists(int'(m_write_resp_tx.bid)) &&
+           wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].size() > 0)
+          s_idx = wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].pop_front();
       end : FIND_SLAVE
 
 
@@ -2379,14 +2416,15 @@ foreach(axi4_slave_write_response_analysis_fifo[i]) begin
 
       //=================================================================
       // WRITEBACK BRESP
-      // Match: valid && needs_writeback && !wb_done && slave == s_idx
+      // Match: the MSHR whose victim address was seen on the AW of this slave
       //=================================================================
       for(int wi = 0; wi < MAX_MSHR; wi++) begin
-        if(scb_mshr[wi].valid          &&
+        if(wi == scb_wb_mshr[s_idx]     &&
+           scb_mshr[wi].valid           &&
            scb_mshr[wi].needs_writeback &&
-           !scb_mshr[wi].wb_done        &&
-           scb_mshr[wi].slave == s_idx) begin
-          
+           !scb_mshr[wi].wb_done) begin
+
+          scb_wb_mshr[s_idx] = -1;
           if(s_write_resp_tx.bresp == 2'b00) begin
             // OKAY: writeback succeeded
             scb_mshr[wi].wb_done  = 1;
@@ -2464,8 +2502,8 @@ foreach(axi4_master_read_address_analysis_fifo[i]) begin
       // L3 lookup — sets expected_l3_hit, allocates MSHR on miss
       l3_handle_read_request(m_idx, m_read_addr_tx, expected_l3_hit);
 
-      // Arbitration tracking
-      rr_read_pending_cnt[s_idx][m_idx]++;
+      // Same ID read data comes back in AR order
+      rd_resp_order[m_idx][int'(m_read_addr_tx.arid)].push_back(s_idx);
 
       $cast(pending_tx.tx, m_read_addr_tx.clone());
 
@@ -2576,7 +2614,6 @@ end
           master_id  = pending_tx.master_id;
           found      = 1;
 
-          check_read_rr_arbitration(s_idx, master_id);
           axi4_read_address_comparison(pending_tx.tx, s_read_addr_tx,
                                        master_id, s_idx);
 
@@ -2691,18 +2728,11 @@ end
                   m_read_data_tx.rlast, m_read_data_tx.rresp.name()),
         UVM_MEDIUM)
 
-      // Search pending_read_txns across all slaves by arid and master_id
+      // Slave of the oldest outstanding read with this RID
       s_idx = -1;
-      for(int s = 0; s < NO_OF_SLAVES; s++) begin
-        if(pending_read_txns[s].exists(m_read_data_tx.rid)) begin
-          if(pending_read_txns[s][m_read_data_tx.rid].size() > 0) begin
-            if(pending_read_txns[s][m_read_data_tx.rid][0].master_id == m_idx) begin
-              s_idx = s;
-              break;
-            end
-          end
-        end
-      end
+      if(rd_resp_order[m_idx].exists(int'(m_read_data_tx.rid)) &&
+         rd_resp_order[m_idx][int'(m_read_data_tx.rid)].size() > 0)
+        s_idx = rd_resp_order[m_idx][int'(m_read_data_tx.rid)][0];
 
       if(s_idx == -1) begin
         `uvm_error("RD_DATA_NO_SLAVE",
@@ -2772,6 +2802,7 @@ end
 
             // NOW pop — transaction fully complete
             void'(pending_read_txns[s_idx][m_read_data_tx.rid].pop_front());
+            void'(rd_resp_order[m_idx][int'(m_read_data_tx.rid)].pop_front());
 
             byte_data_cmp_verified_rlast_count++;
 
@@ -2867,13 +2898,14 @@ end
         // For read miss: done=1 on rlast, MSHR released on master rlast
         // For write miss: done is set only after BOTH rlast AND wlast_seen
         // Do NOT set done here for write miss — let the BRESP path own it
+        // The slave read channel is free again for both
+        active_r_valid[s_idx] = 0;
+        active_r_mshr[s_idx]  = -1;
         if(!scb_mshr[mshr_id].is_write)
           scb_mshr[mshr_id].done = 1;
        // For write miss: just record that rlast was seen; done stays 0
         else begin
           scb_mshr[mshr_id].rlast_seen = 1;   // new field needed
-          active_r_valid[s_idx] = 0;
-          active_r_mshr[s_idx]  = -1;
           if(scb_mshr[mshr_id].wlast_seen) begin
            scb_mshr[mshr_id].done = 1;
            $display("[SCB_WRITE_DONE] time=%0t mshr=%0d — rlast arrived after wlast, done=1 set", $time, mshr_id);

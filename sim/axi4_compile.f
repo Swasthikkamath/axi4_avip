@@ -36,6 +36,7 @@
 //../../src/hvl_top/test/standalone_slave/axi4_standalone_slave_test_pkg.sv //@MODE=slave
 ../../src/hvl_top/test/back_to_back/axi4_back_to_back_test_pkg.sv //@MODE=b2b
 ../../src/hdl_top/axi4_interface/axi4_if.sv
+../../src/hdl_top/axi4_interface/axi4_fabric_arb_if.sv //@MODE=b2b
 // Includes axi4_decoder.sv and axi4_cache_controller.sv
 ../../src/hdl_top/axi4_interconnect/axi4_interconnect.sv //@MODE=b2b
 ../../src/hdl_top/master_agent_bfm/axi4_master_driver_bfm.sv

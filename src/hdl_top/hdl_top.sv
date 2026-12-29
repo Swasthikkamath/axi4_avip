@@ -88,6 +88,13 @@ module hdl_top;
     .slave_if (slave_if)
   );
 
+  // Arbitration view for the fabric scoreboard, observation only
+  axi4_fabric_arb_if arb_if (.aclk(aclk), .aresetn(aresetn));
+
+  initial begin
+    uvm_config_db#(virtual axi4_fabric_arb_if)::set(null, "*", "axi4_fabric_arb_if", arb_if);
+  end
+
   genvar i;
   generate
     for (i=0; i<NO_OF_MASTERS; i++) begin : MASTER_BFM
@@ -95,6 +102,12 @@ module hdl_top;
       // Not driven by the fabric
       assign master_if[i].buser = '0;
       assign master_if[i].ruser = '0;
+      assign arb_if.awvalid[i] = axi_interconnect.m_awvalid[i];
+      assign arb_if.awaddr[i]  = axi_interconnect.m_awaddr[i];
+      assign arb_if.awqos[i]   = axi_interconnect.m_awqos[i];
+      assign arb_if.arvalid[i] = axi_interconnect.m_arvalid[i];
+      assign arb_if.araddr[i]  = axi_interconnect.m_araddr[i];
+      assign arb_if.arqos[i]   = axi_interconnect.m_arqos[i];
     end
     for (i=0; i<NO_OF_SLAVES; i++) begin : SLAVE_BFM
       axi4_slave_agent_bfm #(.SLAVE_ID(i)) axi4_slave_agent_bfm_h(slave_if[i]);
@@ -110,6 +123,10 @@ module hdl_top;
       assign slave_if[i].arqos    = '0;
       assign slave_if[i].arregion = '0;
       assign slave_if[i].aruser   = '0;
+      assign arb_if.wr_grant_valid[i]  = (axi_interconnect.u_ic.wr_active_master[i] != -1);
+      assign arb_if.wr_grant_master[i] = axi_interconnect.u_ic.wr_active_master[i];
+      assign arb_if.rd_grant_valid[i]  = (axi_interconnect.u_ic.rd_active_master[i] != -1);
+      assign arb_if.rd_grant_master[i] = axi_interconnect.u_ic.rd_active_master[i];
     end
   endgenerate
 `else
