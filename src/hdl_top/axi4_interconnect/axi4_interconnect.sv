@@ -20,6 +20,8 @@ module axi_interconnect_cache #(
 
     localparam int MASTER_BITS  = $clog2(NO_OF_MASTERS);
     localparam int EXT_ID_WIDTH = ID_WIDTH + MASTER_BITS;
+    // Attributes that are only passed on : {lock[1:0], prot[2:0], qos[3:0], region[3:0]}
+    localparam int ATTR_WIDTH   = 13;
 
     // =========================================================
     // MASTER SIDE FLATTENING
@@ -32,6 +34,7 @@ module axi_interconnect_cache #(
     logic [1:0]               m_awburst[NO_OF_MASTERS], m_arburst [NO_OF_MASTERS];
     logic [3:0]               m_awcache[NO_OF_MASTERS], m_arcache [NO_OF_MASTERS];
     logic [3:0]               m_awqos  [NO_OF_MASTERS], m_arqos [NO_OF_MASTERS];
+    logic [ATTR_WIDTH-1:0]    m_awattr [NO_OF_MASTERS], m_arattr [NO_OF_MASTERS];
 
     logic [DATA_WIDTH-1:0]      m_wdata [NO_OF_MASTERS];
     logic [(DATA_WIDTH/8)-1:0]  m_wstrb [NO_OF_MASTERS];
@@ -54,6 +57,8 @@ module axi_interconnect_cache #(
         assign m_awburst[i] = master_if[i].awburst;
         assign m_awcache[i] = master_if[i].awcache;
         assign m_awqos[i]   = master_if[i].awqos;
+        assign m_awattr[i]  = {master_if[i].awlock, master_if[i].awprot,
+                              master_if[i].awqos,  master_if[i].awregion};
 
         assign m_wvalid[i]  = master_if[i].wvalid;
         assign m_wdata[i]   = master_if[i].wdata;
@@ -70,6 +75,8 @@ module axi_interconnect_cache #(
         assign m_arburst[i] = master_if[i].arburst;
         assign m_arcache[i] = master_if[i].arcache;
         assign m_arqos[i]   = master_if[i].arqos;
+        assign m_arattr[i]  = {master_if[i].arlock, master_if[i].arprot,
+                              master_if[i].arqos,  master_if[i].arregion};
 
         assign m_rready[i]  = master_if[i].rready;
 
@@ -104,6 +111,7 @@ module axi_interconnect_cache #(
     logic [2:0]                   cache_awsize  [NO_OF_SLAVES];
     logic [1:0]                   cache_awburst [NO_OF_SLAVES];
     logic [3:0]                   cache_awcache [NO_OF_SLAVES];
+    logic [ATTR_WIDTH-1:0]        cache_awattr  [NO_OF_SLAVES];
 
     logic [DATA_WIDTH-1:0]        cache_wdata   [NO_OF_SLAVES];
     logic [(DATA_WIDTH/8)-1:0]    cache_wstrb   [NO_OF_SLAVES];
@@ -114,6 +122,7 @@ module axi_interconnect_cache #(
     logic [2:0]                   cache_arsize  [NO_OF_SLAVES];
     logic [1:0]                   cache_arburst [NO_OF_SLAVES];
     logic [3:0]                   cache_arcache [NO_OF_SLAVES];
+    logic [ATTR_WIDTH-1:0]        cache_arattr  [NO_OF_SLAVES];
 
     logic [EXT_ID_WIDTH-1:0]      cache_bid     [NO_OF_SLAVES];
     logic [EXT_ID_WIDTH-1:0]      cache_rid     [NO_OF_SLAVES];
@@ -138,6 +147,7 @@ module axi_interconnect_cache #(
     logic [2:0]                   s_awsize  [NO_OF_SLAVES];
     logic [1:0]                   s_awburst [NO_OF_SLAVES];
     logic [3:0]                   s_awcache [NO_OF_SLAVES];
+    logic [ATTR_WIDTH-1:0]        s_awattr  [NO_OF_SLAVES];
 
     logic [DATA_WIDTH-1:0]        s_wdata   [NO_OF_SLAVES];
     logic [(DATA_WIDTH/8)-1:0]    s_wstrb   [NO_OF_SLAVES];
@@ -148,6 +158,7 @@ module axi_interconnect_cache #(
     logic [2:0]                   s_arsize  [NO_OF_SLAVES];
     logic [1:0]                   s_arburst [NO_OF_SLAVES];
     logic [3:0]                   s_arcache [NO_OF_SLAVES];
+    logic [ATTR_WIDTH-1:0]        s_arattr  [NO_OF_SLAVES];
 
     logic [EXT_ID_WIDTH-1:0]      s_bid     [NO_OF_SLAVES];
     logic [1:0]                   s_bresp   [NO_OF_SLAVES];
@@ -180,6 +191,7 @@ module axi_interconnect_cache #(
         .m_awburst      (m_awburst),
         .m_awcache      (m_awcache),
         .m_awqos        (m_awqos),
+        .m_awattr       (m_awattr),
         .m_awready      (m_awready),
 
         // Master W
@@ -204,6 +216,7 @@ module axi_interconnect_cache #(
         .m_arburst      (m_arburst),
         .m_arcache      (m_arcache),
         .m_arqos        (m_arqos),
+        .m_arattr       (m_arattr),
         .m_arready      (m_arready),
 
         // Master R
@@ -222,6 +235,7 @@ module axi_interconnect_cache #(
         .cache_awsize   (cache_awsize),
         .cache_awburst  (cache_awburst),
         .cache_awcache  (cache_awcache),
+        .cache_awattr   (cache_awattr),
         .cache_awready  (cache_awready),
 
         // Cache W (interconnect -> cache)
@@ -245,6 +259,7 @@ module axi_interconnect_cache #(
         .cache_arsize   (cache_arsize),
         .cache_arburst  (cache_arburst),
         .cache_arcache  (cache_arcache),
+        .cache_arattr   (cache_arattr),
         .cache_arready  (cache_arready),
 
         // Cache R (cache -> interconnect)
@@ -284,6 +299,7 @@ module axi_interconnect_cache #(
         .cache_awsize   (cache_awsize),
         .cache_awburst  (cache_awburst),
         .cache_awcache  (cache_awcache),
+        .cache_awattr   (cache_awattr),
 
         // W from interconnect
         .cache_wvalid   (cache_wvalid),
@@ -307,6 +323,7 @@ module axi_interconnect_cache #(
         .cache_arsize   (cache_arsize),
         .cache_arburst  (cache_arburst),
         .cache_arcache  (cache_arcache),
+        .cache_arattr   (cache_arattr),
 
         // R to interconnect
         .cache_rvalid   (cache_rvalid),
@@ -326,6 +343,7 @@ module axi_interconnect_cache #(
         .s_awsize       (s_awsize),
         .s_awburst      (s_awburst),
         .s_awcache      (s_awcache),
+        .s_awattr       (s_awattr),
 
         // W to slave
         .s_wvalid       (s_wvalid),
@@ -349,6 +367,7 @@ module axi_interconnect_cache #(
         .s_arsize       (s_arsize),
         .s_arburst      (s_arburst),
         .s_arcache      (s_arcache),
+        .s_arattr       (s_arattr),
 
         // R from slave
         .s_rvalid       (s_rvalid),
@@ -376,6 +395,8 @@ module axi_interconnect_cache #(
         assign slave_if[s].awsize  = s_awsize[s];
         assign slave_if[s].awburst = s_awburst[s];
         assign slave_if[s].awcache = s_awcache[s];
+        assign {slave_if[s].awlock, slave_if[s].awprot,
+                slave_if[s].awqos,  slave_if[s].awregion} = s_awattr[s];
 
         // W channel (cache -> slave)
         assign slave_if[s].wvalid  = s_wvalid[s];
@@ -399,6 +420,8 @@ module axi_interconnect_cache #(
         assign slave_if[s].arsize  = s_arsize[s];
         assign slave_if[s].arburst = s_arburst[s];
         assign slave_if[s].arcache = s_arcache[s];
+        assign {slave_if[s].arlock, slave_if[s].arprot,
+                slave_if[s].arqos,  slave_if[s].arregion} = s_arattr[s];
 
         // R channel (slave -> cache)
         assign s_rvalid[s]         = slave_if[s].rvalid;

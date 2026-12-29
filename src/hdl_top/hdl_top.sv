@@ -112,16 +112,8 @@ module hdl_top;
     for (i=0; i<NO_OF_SLAVES; i++) begin : SLAVE_BFM
       axi4_slave_agent_bfm #(.SLAVE_ID(i)) axi4_slave_agent_bfm_h(slave_if[i]);
       // Not driven by the fabric
-      assign slave_if[i].awlock   = '0;
-      assign slave_if[i].awprot   = '0;
-      assign slave_if[i].awqos    = '0;
-      assign slave_if[i].awregion = '0;
       assign slave_if[i].awuser   = '0;
       assign slave_if[i].wuser    = '0;
-      assign slave_if[i].arlock   = '0;
-      assign slave_if[i].arprot   = '0;
-      assign slave_if[i].arqos    = '0;
-      assign slave_if[i].arregion = '0;
       assign slave_if[i].aruser   = '0;
       assign arb_if.wr_grant_valid[i]  = (axi_interconnect.u_ic.wr_active_master[i] != -1);
       assign arb_if.wr_grant_master[i] = axi_interconnect.u_ic.wr_active_master[i];

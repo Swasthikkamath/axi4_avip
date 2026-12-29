@@ -11,7 +11,10 @@ module axi_cache_controller #(
   parameter int CACHE_LINE_SIZE = 16,
   parameter int NUM_SETS        = 64,
   parameter int ASSOCIATIVITY   = 4,
-  parameter int NUM_MSHR        = 4
+  parameter int NUM_MSHR        = 4,
+
+  // Attributes that are only passed on : {lock[1:0], prot[2:0], qos[3:0], region[3:0]}
+  localparam int ATTR_WIDTH     = 13
 )(
   input  logic aclk,
   input  logic aresetn,
@@ -25,6 +28,7 @@ module axi_cache_controller #(
   input  logic [2:0]                    cache_awsize  [NO_OF_SLAVES],
   input  logic [1:0]                    cache_awburst [NO_OF_SLAVES],
   input  logic [3:0]                    cache_awcache [NO_OF_SLAVES],
+  input  logic [ATTR_WIDTH-1:0]         cache_awattr  [NO_OF_SLAVES],
 
   // WRITE DATA (input from interconnect)
   input  logic [NO_OF_SLAVES-1:0]       cache_wvalid,
@@ -48,6 +52,7 @@ module axi_cache_controller #(
   input  logic [2:0]                    cache_arsize  [NO_OF_SLAVES],
   input  logic [1:0]                    cache_arburst [NO_OF_SLAVES],
   input  logic [3:0]                    cache_arcache [NO_OF_SLAVES],
+  input  logic [ATTR_WIDTH-1:0]         cache_arattr  [NO_OF_SLAVES],
 
   // READ DATA (output to interconnect)
   output logic [NO_OF_SLAVES-1:0]       cache_rvalid,
@@ -66,6 +71,7 @@ module axi_cache_controller #(
   output logic [2:0]                    s_awsize  [NO_OF_SLAVES],
   output logic [1:0]                    s_awburst [NO_OF_SLAVES],
   output logic [3:0]                    s_awcache [NO_OF_SLAVES],
+  output logic [ATTR_WIDTH-1:0]         s_awattr  [NO_OF_SLAVES],
 
   // WRITE DATA (to slave)
   output logic [NO_OF_SLAVES-1:0]       s_wvalid,
@@ -89,6 +95,7 @@ module axi_cache_controller #(
   output logic [2:0]                    s_arsize  [NO_OF_SLAVES],
   output logic [1:0]                    s_arburst [NO_OF_SLAVES],
   output logic [3:0]                    s_arcache [NO_OF_SLAVES],
+  output logic [ATTR_WIDTH-1:0]         s_arattr  [NO_OF_SLAVES],
 
   // READ DATA (from slave)
   input  logic [NO_OF_SLAVES-1:0]       s_rvalid,
@@ -138,6 +145,18 @@ module axi_cache_controller #(
 
   // =========================================================================
   // CACHE POLICY DECODE
+  //
+  //   AxCACHE              hit                          miss
+  //   000x device          write back and drop the      forward, not cached
+  //   001x non cacheable     line, then forward
+  //   write back read      from the line                refill if ARCACHE[2], else forward
+  //   write back write     into the line, dirty         refill if AWCACHE[3], else forward
+  //   write through read   from the line                refill if ARCACHE[2], else forward
+  //   write through write  forward and update the line  forward, then refill if AWCACHE[3]
+  //
+  // A forwarded request reaches the slave as the master sent it, and its response
+  // is the response of the slave. The reserved values, cacheable but not
+  // modifiable, are forwarded like non cacheable.
   // =========================================================================
   typedef struct packed {
     logic write_back;
@@ -166,7 +185,7 @@ module axi_cache_controller #(
       p.modifiable = 1'b0;
       return p;
     end
-    if (axcache[3:2] == 2'b00) begin
+    if (axcache[3:2] == 2'b00 || !axcache[1]) begin
       p.cacheable = 1'b0;
       return p;
     end
@@ -230,8 +249,30 @@ module axi_cache_controller #(
     logic wb_done;
     logic wb_error;
     logic wlast_seen;
-    logic [7:0] arlen;
+    logic [7:0] arlen;     // AxLEN of the request, read or write
+    // What the request needs
+    logic fwd;             // goes to the slave as it is
+    logic fwd_done;        // forwarded write answered by the slave
+    logic alloc;           // fills the line into way
+    logic inval;           // way holds a copy that is dropped, after its write back
+    logic update;          // way holds a copy that also takes the write data
+    logic [2:0]            axsize;
+    logic [1:0]            axburst;
+    logic [3:0]            axcache;
+    logic [ATTR_WIDTH-1:0] axattr;
   } mshr_t;
+
+  // The same decision at the accept, before it is stored in an MSHR
+  typedef struct packed {
+    logic fwd;
+    logic alloc;
+    logic inval;
+    logic update;
+    logic [$clog2(ASSOCIATIVITY)-1:0] way;
+  } plan_t;
+
+  plan_t rd_plan [NO_OF_SLAVES];
+  plan_t wr_plan [NO_OF_SLAVES];
 
   mshr_t mshr [NUM_MSHR];
 
@@ -323,6 +364,8 @@ module axi_cache_controller #(
   // =========================================================================
   // HIT/MISS AND RESPONSE SIGNALS
   // =========================================================================
+  // hit  : served by the line alone
+  // miss : needs an MSHR, for a refill, a forward or both
   logic rd_cache_hit  [NO_OF_SLAVES];
   logic rd_cache_miss [NO_OF_SLAVES];
   logic wr_cache_hit  [NO_OF_SLAVES];
@@ -377,19 +420,30 @@ module axi_cache_controller #(
 
   wb_state_t                         wb_state;
   logic                              wb_active;
+  logic                              wb_fwd;      // forwarded write, not a write back
   logic [$clog2(NUM_MSHR)-1:0]       wb_mshr_id;
   logic [$clog2(NO_OF_SLAVES)-1:0]   wb_slave;
   logic [$clog2(WORDS_PER_LINE)-1:0] wb_beat;
+  logic                              wb_last;
+
+  always_comb begin
+    wb_last = wb_fwd ? (8'(wb_beat) == mshr[wb_mshr_id].arlen)
+                     : (int'(wb_beat) == WORDS_PER_LINE-1);
+  end
 
   // =========================================================================
   // WRITE BACK TARGET  (combinational)
   //
   // The victim line can belong to another slave than the request that evicts it,
-  // so the slave is decoded from the address of the victim line.
+  // so the slave is decoded from the address of the victim line. A forwarded
+  // write goes to the slave of the request.
   // =========================================================================
   always_comb begin
-    wb_slave = decode_slave({tag_array[mshr[wb_mshr_id].index][mshr[wb_mshr_id].way],
-                             mshr[wb_mshr_id].index, {OFFSET_BITS{1'b0}}});
+    if (wb_fwd)
+      wb_slave = mshr[wb_mshr_id].slave;
+    else
+      wb_slave = decode_slave({tag_array[mshr[wb_mshr_id].index][mshr[wb_mshr_id].way],
+                               mshr[wb_mshr_id].index, {OFFSET_BITS{1'b0}}});
   end
 
   // =========================================================================
@@ -407,20 +461,20 @@ module axi_cache_controller #(
   //
   // Only one request, read or write, on any port, is accepted per cycle. The
   // lookup result, the victim way and the ready all come from this block, so a
-  // request that sees ready is always either a hit or gets an MSHR.
+  // request that sees ready is always either a hit or gets an MSHR. A request that
+  // is forwarded also takes an MSHR, so two requests to one line never overlap,
+  // whatever their attributes are.
   //
   // A request waits, with ready low, while
   //   - an MSHR holds the same line, from its allocation to its response
   //   - an MSHR owns the way the request hits, that line is being replaced
   //   - a write hit is in progress in the same set
-  //   - a write would change a line that a read hit is still sending
-  //   - a miss has no free MSHR, no free way, or its victim is a line that a
+  //   - it would change or drop a line that a read hit is still sending
+  //   - it needs an MSHR or a way and none is free, or its victim is a line that a
   //     read hit is still sending
   // Each of these ends without help from the waiting request.
   // =========================================================================
   logic rd_ready [NO_OF_SLAVES];
-  logic [$clog2(ASSOCIATIVITY)-1:0] rd_victim_way [NO_OF_SLAVES];
-  logic [$clog2(ASSOCIATIVITY)-1:0] wr_victim_way [NO_OF_SLAVES];
 
   always_comb begin
     bit                               accepted;
@@ -430,6 +484,9 @@ module axi_cache_controller #(
     bit                               tag_hit;
     bit                               victim_found;
     bit                               stall;
+    bit                               line_only;
+    axi_cache_policy_s                policy;
+    plan_t                            plan;
     logic [INDEX_BITS-1:0]            idx;
     logic [TAG_BITS-1:0]              tag;
     logic [$clog2(ASSOCIATIVITY)-1:0] hit_way;
@@ -443,12 +500,12 @@ module axi_cache_controller #(
       rd_cache_hit[m]  = 1'b0;
       rd_cache_miss[m] = 1'b0;
       rd_hit_way[m]    = '0;
-      rd_victim_way[m] = '0;
+      rd_plan[m]       = '0;
       wr_req_ready[m]  = 1'b0;
       wr_cache_hit[m]  = 1'b0;
       wr_cache_miss[m] = 1'b0;
       wr_hit_way[m]    = '0;
-      wr_victim_way[m] = '0;
+      wr_plan[m]       = '0;
     end
 
     // Reads first, then writes, lowest port first
@@ -459,10 +516,12 @@ module axi_cache_controller #(
         request = wr_req_valid[p] && !w_locked[p];
         idx     = wr_index[p];
         tag     = wr_tag[p];
+        policy  = wr_policy[p];
       end else begin
         request = cache_arvalid[p] && !r_locked[p];
         idx     = rd_index[p];
         tag     = rd_tag[p];
+        policy  = rd_policy[p];
       end
 
       // Tag compare
@@ -480,7 +539,7 @@ module axi_cache_controller #(
       way_owned = '0;
       for (int i = 0; i < NUM_MSHR; i++) begin
         if (mshr[i].valid && mshr[i].index == idx) begin
-          way_owned[mshr[i].way] = 1'b1;
+          if (mshr[i].alloc || mshr[i].inval || mshr[i].update) way_owned[mshr[i].way] = 1'b1;
           if (mshr[i].tag == tag) stall = 1'b1;
         end
       end
@@ -508,29 +567,40 @@ module axi_cache_controller #(
         end
       end
 
+      // What the request needs, see CACHE POLICY DECODE
+      line_only   = tag_hit && policy.cacheable && !(is_write && policy.write_through);
+      plan        = '0;
+      plan.inval  = tag_hit && !policy.cacheable;
+      plan.update = tag_hit && policy.cacheable && is_write && policy.write_through;
+      plan.alloc  = !tag_hit && policy.cacheable &&
+                    (is_write ? policy.write_allocate : policy.read_allocate);
+      plan.fwd    = !line_only && (!plan.alloc || (is_write && policy.write_through));
+      plan.way    = tag_hit ? hit_way : victim_way;
+
       // Read hits in progress
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
         if (rd_hit_active[m] && get_index(rd_hit_addr_latched[m]) == idx) begin
-          if (tag_hit && is_write && rd_hit_way_latched[m] == hit_way) stall = 1'b1;
-          if (!tag_hit && rd_hit_way_latched[m] == victim_way)         stall = 1'b1;
+          if (tag_hit && (is_write || plan.inval) && rd_hit_way_latched[m] == hit_way) stall = 1'b1;
+          if (plan.alloc && rd_hit_way_latched[m] == victim_way)                       stall = 1'b1;
         end
       end
-      if (!tag_hit && (mshr_full || !victim_found)) stall = 1'b1;
+      if (!line_only && mshr_full)       stall = 1'b1;
+      if (plan.alloc && !victim_found)   stall = 1'b1;
 
       if (request && !stall && !accepted) begin
         accepted = 1'b1;
         if (is_write) begin
           wr_req_ready[p]  = 1'b1;
-          wr_cache_hit[p]  = tag_hit;
-          wr_cache_miss[p] = !tag_hit;
+          wr_cache_hit[p]  = line_only;
+          wr_cache_miss[p] = !line_only;
           wr_hit_way[p]    = hit_way;
-          wr_victim_way[p] = victim_way;
+          wr_plan[p]       = plan;
         end else begin
           rd_ready[p]      = 1'b1;
-          rd_cache_hit[p]  = tag_hit;
-          rd_cache_miss[p] = !tag_hit;
+          rd_cache_hit[p]  = line_only;
+          rd_cache_miss[p] = !line_only;
           rd_hit_way[p]    = hit_way;
-          rd_victim_way[p] = victim_way;
+          rd_plan[p]       = plan;
         end
       end
     end
@@ -708,6 +778,13 @@ end
               lru_counter[rd_index[m]][w] <= lru_counter[rd_index[m]][w] + 1;
           lru_counter[rd_index[m]][rd_hit_way[m]] <= 8'h00;
         end
+        // Once per write through hit, at the AW handshake
+        if (wr_cache_miss[m] && wr_plan[m].update) begin
+          for (int w = 0; w < ASSOCIATIVITY; w++)
+            if (lru_counter[wr_index[m]][w] < 8'hFF)
+              lru_counter[wr_index[m]][w] <= lru_counter[wr_index[m]][w] + 1;
+          lru_counter[wr_index[m]][wr_plan[m].way] <= 8'h00;
+        end
       end
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
         if (wr_hit_active[m] && wr_data_valid_g[m] && wr_data_last_g[m] && cache_wready[m]) begin
@@ -721,7 +798,10 @@ end
   end
 
   // =========================================================================
-  // BLOCK D — wb_state, wb_active, wb_mshr_id, wb_beat  (FSM control only)
+  // BLOCK D — wb_state, wb_active, wb_fwd, wb_mshr_id, wb_beat  (FSM control only)
+  //
+  // Every write to a slave : the write back of a dirty line, and a forwarded write
+  // once all its data is in the MSHR. An MSHR that needs both writes back first.
   //
   // mshr field writes that were previously here (needs_writeback, wb_done,
   // wb_error, resp_code) are now in BLOCK E.
@@ -731,6 +811,7 @@ end
     if (!aresetn) begin
       wb_state   <= WB_IDLE;
       wb_active  <= 1'b0;
+      wb_fwd     <= 1'b0;
       wb_mshr_id <= '0;
       wb_beat    <= '0;
     end else begin
@@ -744,6 +825,15 @@ end
               wb_mshr_id <= i[$clog2(NUM_MSHR)-1:0];
               wb_state   <= WB_AW;
               wb_active  <= 1'b1;
+              wb_fwd     <= 1'b0;
+              break;
+            end
+            if (mshr[i].valid && mshr[i].is_write && mshr[i].fwd &&
+                !mshr[i].fwd_done && mshr[i].wlast_seen) begin
+              wb_mshr_id <= i[$clog2(NUM_MSHR)-1:0];
+              wb_state   <= WB_AW;
+              wb_active  <= 1'b1;
+              wb_fwd     <= 1'b1;
               break;
             end
           end
@@ -758,7 +848,7 @@ end
         WB_W: begin
           if (s_wready[wb_slave]) begin
             $display("In WB WRITE DATA state and received s_wready,moving to WB_RESP");
-            if (wb_beat == WORDS_PER_LINE-1)
+            if (wb_last)
               wb_state <= WB_RESP;
             else
               wb_beat <= wb_beat + 1'b1;
@@ -808,6 +898,16 @@ end
         mshr[i].resp_code       <= 2'b00;
         mshr[i].wbeat_count     <= '0;
         mshr[i].wlast_seen <= 1'b0;
+        mshr[i].arlen           <= '0;
+        mshr[i].fwd             <= 1'b0;
+        mshr[i].fwd_done        <= 1'b0;
+        mshr[i].alloc           <= 1'b0;
+        mshr[i].inval           <= 1'b0;
+        mshr[i].update          <= 1'b0;
+        mshr[i].axsize          <= '0;
+        mshr[i].axburst         <= '0;
+        mshr[i].axcache         <= '0;
+        mshr[i].axattr          <= '0;
         for (int wb = 0; wb < WORDS_PER_LINE; wb++) begin
           mshr[i].wdata_buf[wb] <= '0;
           mshr[i].wstrb_buf[wb] <= '0;
@@ -849,7 +949,15 @@ end
       end
 
       // E-2: WB_RESP mshr field updates
-      if (wb_state == WB_RESP && s_bvalid[wb_slave]) begin
+      if (wb_state == WB_RESP && s_bvalid[wb_slave] && wb_fwd) begin
+        // Forwarded write. The line is only refilled after an OKAY
+        mshr[wb_mshr_id].fwd_done <= 1'b1;
+        if (s_bresp[wb_slave] != 2'b00)
+          mshr[wb_mshr_id].resp_code <= s_bresp[wb_slave];
+        if (!mshr[wb_mshr_id].alloc || s_bresp[wb_slave] != 2'b00)
+          mshr[wb_mshr_id].done <= 1'b1;
+      end
+      else if (wb_state == WB_RESP && s_bvalid[wb_slave]) begin
         if (s_bresp[wb_slave] == 2'b00) begin
           mshr[wb_mshr_id].needs_writeback <= 1'b0;
           mshr[wb_mshr_id].wb_done         <= 1'b1;
@@ -861,9 +969,10 @@ end
         end
       end
 
-      // E-3: Refill read address, one read outstanding per slave.
+      // E-3: Read address of a refill or a forwarded read, one read outstanding per slave.
       // A write miss is refilled only after its last data beat, so the write
-      // buffer is complete when the refill data is merged with it.
+      // buffer is complete when the refill data is merged with it. A forwarded write
+      // is refilled only after the slave has answered it, so the refill reads the new data.
       for (int s = 0; s < NO_OF_SLAVES; s++) begin
         if (ar_req_valid[s]) begin
           if (s_arready[s]) begin
@@ -876,10 +985,11 @@ end
         end
         else if (!active_r_valid[s]) begin
           for (int i = 0; i < NUM_MSHR; i++) begin
-            if (mshr[i].valid && !mshr[i].ar_sent &&
+            if (mshr[i].valid && !mshr[i].ar_sent && !mshr[i].done &&
                 int'(mshr[i].slave) == s &&
                 (!mshr[i].needs_writeback || mshr[i].wb_done) &&
-                (!mshr[i].is_write || mshr[i].wlast_seen)) begin
+                (!mshr[i].is_write || (mshr[i].wlast_seen && mshr[i].alloc &&
+                                       (!mshr[i].fwd || mshr[i].fwd_done)))) begin
               ar_req_valid[s] <= 1'b1;
               ar_req_mshr[s]  <= i[$clog2(NUM_MSHR)-1:0];
               break;
@@ -896,6 +1006,12 @@ end
           if (mshr[i].valid && s_rvalid[s] && s_rid[s] == mshr[i].axi_id) begin
             $display("[%0t] CACHE R_BEAT: slave=%0d mshr=%0d | beat=%0d rlast=%0b",$time,s,i,mshr[i].beat,s_rlast[s]);
             mshr[i].beat <= mshr[i].beat + 1'b1;
+            // Forwarded read : the data stays in the MSHR, not in the cache
+            if (!mshr[i].alloc) begin
+              automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
+              word = get_word_index(mshr[i].addr) + mshr[i].beat;
+              mshr[i].wdata_buf[word] <= s_rdata[s];
+            end
             if (s_rresp[s] != 2'b00)
               mshr[i].resp_code <= s_rresp[s];
             if (s_rlast[s]) begin
@@ -944,11 +1060,20 @@ end
                 mshr[i].addr            <= rd_req_addr[m];
                 mshr[i].index           <= rd_index[m];
                 mshr[i].tag             <= rd_tag[m];
-                mshr[i].way             <= rd_victim_way[m];
+                mshr[i].way             <= rd_plan[m].way;
                 mshr[i].slave           <= decode_slave(rd_req_addr[m]);
                 mshr[i].beat            <= '0;
                 mshr[i].axi_id          <= rd_req_id[m];
                 mshr[i].arlen           <= cache_arlen[m];
+                mshr[i].axsize          <= cache_arsize[m];
+                mshr[i].axburst         <= cache_arburst[m];
+                mshr[i].axcache         <= cache_arcache[m];
+                mshr[i].axattr          <= cache_arattr[m];
+                mshr[i].fwd             <= rd_plan[m].fwd;
+                mshr[i].fwd_done        <= 1'b0;
+                mshr[i].alloc           <= rd_plan[m].alloc;
+                mshr[i].inval           <= rd_plan[m].inval;
+                mshr[i].update          <= rd_plan[m].update;
                 mshr[i].done            <= 1'b0;
                 mshr[i].ar_sent         <= 1'b0;
                 mshr[i].wb_done         <= 1'b0;
@@ -956,15 +1081,16 @@ end
                 mshr[i].resp_code       <= 2'b00;
                 mshr[i].wbeat_count     <= '0;
                 mshr[i].wlast_seen      <= 1'b0;
-                mshr[i].needs_writeback <= valid_array[rd_index[m]][rd_victim_way[m]] &&
-                                           dirty_array[rd_index[m]][rd_victim_way[m]];
+                mshr[i].needs_writeback <= (rd_plan[m].alloc || rd_plan[m].inval) &&
+                                           valid_array[rd_index[m]][rd_plan[m].way] &&
+                                           dirty_array[rd_index[m]][rd_plan[m].way];
                 for (int wb = 0; wb < WORDS_PER_LINE; wb++) begin
                   mshr[i].wdata_buf[wb] <= '0;
                   mshr[i].wstrb_buf[wb] <= '0;
                 end
-                $display("[%0t] CACHE_MSHR_ALLOC: port=%0d mshr=%0d addr=%0h index=%0d tag=%0h way=%0d write=0 victim_dirty=%0b",
-                         $time, m, i, rd_req_addr[m], rd_index[m], rd_tag[m], rd_victim_way[m],
-                         valid_array[rd_index[m]][rd_victim_way[m]] && dirty_array[rd_index[m]][rd_victim_way[m]]);
+                $display("[%0t] CACHE_MSHR_ALLOC: port=%0d mshr=%0d addr=%0h index=%0d tag=%0h way=%0d write=0 victim_dirty=%0b fwd=%0b alloc=%0b",
+                         $time, m, i, rd_req_addr[m], rd_index[m], rd_tag[m], rd_plan[m].way,
+                         valid_array[rd_index[m]][rd_plan[m].way] && dirty_array[rd_index[m]][rd_plan[m].way], rd_plan[m].fwd, rd_plan[m].alloc);
                 break;
               end
             end
@@ -978,11 +1104,20 @@ end
                 mshr[i].addr            <= wr_req_addr[m];
                 mshr[i].index           <= wr_index[m];
                 mshr[i].tag             <= wr_tag[m];
-                mshr[i].way             <= wr_victim_way[m];
+                mshr[i].way             <= wr_plan[m].way;
                 mshr[i].slave           <= decode_slave(wr_req_addr[m]);
                 mshr[i].beat            <= '0;
                 mshr[i].axi_id          <= wr_req_id[m];
-                mshr[i].arlen           <= 8'd0;
+                mshr[i].arlen           <= cache_awlen[m];
+                mshr[i].axsize          <= cache_awsize[m];
+                mshr[i].axburst         <= cache_awburst[m];
+                mshr[i].axcache         <= cache_awcache[m];
+                mshr[i].axattr          <= cache_awattr[m];
+                mshr[i].fwd             <= wr_plan[m].fwd;
+                mshr[i].fwd_done        <= 1'b0;
+                mshr[i].alloc           <= wr_plan[m].alloc;
+                mshr[i].inval           <= wr_plan[m].inval;
+                mshr[i].update          <= wr_plan[m].update;
                 mshr[i].done            <= 1'b0;
                 mshr[i].ar_sent         <= 1'b0;
                 mshr[i].wb_done         <= 1'b0;
@@ -990,15 +1125,16 @@ end
                 mshr[i].resp_code       <= 2'b00;
                 mshr[i].wbeat_count     <= '0;
                 mshr[i].wlast_seen      <= 1'b0;
-                mshr[i].needs_writeback <= valid_array[wr_index[m]][wr_victim_way[m]] &&
-                                           dirty_array[wr_index[m]][wr_victim_way[m]];
+                mshr[i].needs_writeback <= (wr_plan[m].alloc || wr_plan[m].inval) &&
+                                           valid_array[wr_index[m]][wr_plan[m].way] &&
+                                           dirty_array[wr_index[m]][wr_plan[m].way];
                 for (int wb = 0; wb < WORDS_PER_LINE; wb++) begin
                   mshr[i].wdata_buf[wb] <= '0;
                   mshr[i].wstrb_buf[wb] <= '0;
                 end
-                $display("[%0t] CACHE_MSHR_ALLOC: port=%0d mshr=%0d addr=%0h index=%0d tag=%0h way=%0d write=1 victim_dirty=%0b",
-                         $time, m, i, wr_req_addr[m], wr_index[m], wr_tag[m], wr_victim_way[m],
-                         valid_array[wr_index[m]][wr_victim_way[m]] && dirty_array[wr_index[m]][wr_victim_way[m]]);
+                $display("[%0t] CACHE_MSHR_ALLOC: port=%0d mshr=%0d addr=%0h index=%0d tag=%0h way=%0d write=1 victim_dirty=%0b fwd=%0b alloc=%0b",
+                         $time, m, i, wr_req_addr[m], wr_index[m], wr_tag[m], wr_plan[m].way,
+                         valid_array[wr_index[m]][wr_plan[m].way] && dirty_array[wr_index[m]][wr_plan[m].way], wr_plan[m].fwd, wr_plan[m].alloc);
                 break;
               end
             end
@@ -1016,6 +1152,7 @@ end
   //   F-1  WB_RESP dirty clear
   //   F-2  Write-hit byte update  (data_array, dirty_array)
   //   F-3  Read data line fill    (data_array, tag_array, valid_array, dirty_array)
+  //   F-4  Copies found by a forwarded request  (dropped or updated)
   // =========================================================================
   always_ff @(posedge aclk or negedge aresetn) begin
     if (!aresetn) begin
@@ -1031,7 +1168,7 @@ end
     end else begin
 
       // F-1: WB_RESP — clear dirty bit after successful writeback
-      if (wb_state == WB_RESP && s_bvalid[wb_slave]) begin
+      if (wb_state == WB_RESP && s_bvalid[wb_slave] && !wb_fwd) begin
         if (s_bresp[wb_slave] == 2'b00) begin
           dirty_array[mshr[wb_mshr_id].index]
                      [mshr[wb_mshr_id].way] <= 1'b0;
@@ -1059,7 +1196,7 @@ end
         if (active_r_valid[s]) begin
           int i;
           i = int'(active_r_mshr[s]);
-          if (mshr[i].valid && s_rvalid[s] &&
+          if (mshr[i].valid && mshr[i].alloc && s_rvalid[s] &&
                s_rid[s][ID_WIDTH-1:0] == mshr[i].axi_id[ID_WIDTH-1:0]) begin // s_rid[s] == mshr[i].axi_id
             // Write word-by-word using mshr beat (read from E-4 which increments it)
             // Use current beat value before E-4 increments it this cycle
@@ -1087,8 +1224,9 @@ end
                        $time, i, wb, mshr[i].wdata_buf[wb], mshr[i].wstrb_buf[wb],
                        mshr[i].index, mshr[i].way, wb);
                   end
-                  dirty_array[mshr[i].index][mshr[i].way] <= 1'b1;
-                  $display("[DIRTY_SET] time=%0t dirty_array made 1 for set=%0d way=%0d | mshr=%0d valid=%0b is_write=%0b tag=%h axi_id=%h beat=%0d resp=%0b",$time,mshr[i].index,mshr[i].way,i,mshr[i].valid,mshr[i].is_write,mshr[i].tag,mshr[i].axi_id,mshr[i].beat,mshr[i].resp_code);
+                  // Write through data is already in the slave
+                  dirty_array[mshr[i].index][mshr[i].way] <= !mshr[i].fwd;
+                  $display("[DIRTY_SET] time=%0t dirty_array written for set=%0d way=%0d | mshr=%0d valid=%0b is_write=%0b tag=%h axi_id=%h beat=%0d resp=%0b",$time,mshr[i].index,mshr[i].way,i,mshr[i].valid,mshr[i].is_write,mshr[i].tag,mshr[i].axi_id,mshr[i].beat,mshr[i].resp_code);
                 end else begin
                   dirty_array[mshr[i].index][mshr[i].way] <= 1'b0;
                   $display("[PRE_MERGE_CHECK_ELSE] mshr=%0d wbeat_count=%0d wlast_seen=%0b", 
@@ -1100,11 +1238,29 @@ end
         end
       end
 
+      // F-4: Copies found by a forwarded request
+      for (int i = 0; i < NUM_MSHR; i++) begin
+        // Non cacheable : drop the copy. needs_writeback falls when a dirty copy
+        // has been written back with OKAY, after an error the copy is kept
+        if (mshr[i].valid && mshr[i].inval && !mshr[i].needs_writeback)
+          valid_array[mshr[i].index][mshr[i].way] <= 1'b0;
+      end
+      // Write through hit : the copy takes the data once the slave has it. A copy
+      // that was dirty stays dirty, its other bytes are not in the slave yet
+      if (wb_state == WB_RESP && s_bvalid[wb_slave] && wb_fwd &&
+          mshr[wb_mshr_id].update && s_bresp[wb_slave] == 2'b00) begin
+        for (int wb = 0; wb < WORDS_PER_LINE; wb++)
+          for (int b = 0; b < DATA_WIDTH/8; b++)
+            if (mshr[wb_mshr_id].wstrb_buf[wb][b])
+              data_array[mshr[wb_mshr_id].index][mshr[wb_mshr_id].way][wb][8*b +: 8]
+                <= mshr[wb_mshr_id].wdata_buf[wb][8*b +: 8];
+      end
+
     end // else
   end // BLOCK F
 
   // =========================================================================
-  // WRITE-BACK AXI DOWNSTREAM  (combinational)
+  // WRITE AXI DOWNSTREAM, write back or forwarded write  (combinational)
   // =========================================================================
   always_comb begin
     s_awvalid = '0;
@@ -1114,6 +1270,7 @@ end
     s_awsize  = '{default:3'b010};
     s_awburst = '{default:2'b01};
     s_awcache = '{default:'0};
+    s_awattr  = '{default:'0};
     s_wvalid  = '0;
     s_wdata   = '{default:'0};
     s_wstrb   = '{default:{(DATA_WIDTH/8){1'b1}}};
@@ -1131,12 +1288,26 @@ end
                             {OFFSET_BITS{1'b0}}};
           s_awid[sid]    = mshr[wb_mshr_id].axi_id;
           s_awlen[sid]   = 8'(WORDS_PER_LINE - 1);
+          if (wb_fwd) begin
+            s_awaddr[sid]  = mshr[wb_mshr_id].addr;
+            s_awlen[sid]   = mshr[wb_mshr_id].arlen;
+            s_awsize[sid]  = mshr[wb_mshr_id].axsize;
+            s_awburst[sid] = mshr[wb_mshr_id].axburst;
+            s_awcache[sid] = mshr[wb_mshr_id].axcache;
+            s_awattr[sid]  = mshr[wb_mshr_id].axattr;
+          end
           $display("[%0t] WB_AW -> SLAVE=%0d AWADDR=%h AWID=%0d AWLEN=%0d AWSIZE=%0d AWBURST=%0d",$time,sid,s_awaddr[sid],s_awid[sid],s_awlen[sid],s_awsize[sid],s_awburst[sid]);
         end
         WB_W: begin
           s_wvalid[sid] = 1'b1;
           s_wdata[sid]  = data_array[idx][way][wb_beat];
-          s_wlast[sid]  = (wb_beat == WORDS_PER_LINE-1);
+          s_wlast[sid]  = wb_last;
+          if (wb_fwd) begin
+            automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
+            word = get_word_index(mshr[wb_mshr_id].addr) + wb_beat;
+            s_wdata[sid] = mshr[wb_mshr_id].wdata_buf[word];
+            s_wstrb[sid] = mshr[wb_mshr_id].wstrb_buf[word];
+          end
           $display("[%0t] WB_W  -> SLAVE=%0d WDATA=%h WSTRB=%h WLAST=%0b BEAT=%0d",$time,sid,s_wdata[sid],s_wstrb[sid],s_wlast[sid],wb_beat);
         end
         default: ;
@@ -1155,6 +1326,7 @@ end
     s_arsize  = '{default:3'b010};
     s_arburst = '{default:2'b01};
     s_arcache = '{default:'0};
+    s_arattr  = '{default:'0};
     for (int s = 0; s < NO_OF_SLAVES; s++) begin
       if (ar_req_valid[s]) begin
         s_arvalid[s] = 1'b1;
@@ -1162,6 +1334,15 @@ end
                         {OFFSET_BITS{1'b0}}};
         s_arlen[s]   = 8'(WORDS_PER_LINE - 1);
         s_arid[s]    = mshr[ar_req_mshr[s]].axi_id;
+        if (!mshr[ar_req_mshr[s]].alloc) begin
+          // Forwarded read
+          s_araddr[s]  = mshr[ar_req_mshr[s]].addr;
+          s_arlen[s]   = mshr[ar_req_mshr[s]].arlen;
+          s_arsize[s]  = mshr[ar_req_mshr[s]].axsize;
+          s_arburst[s] = mshr[ar_req_mshr[s]].axburst;
+          s_arcache[s] = mshr[ar_req_mshr[s]].axcache;
+          s_arattr[s]  = mshr[ar_req_mshr[s]].axattr;
+        end
       end
     end
   end
@@ -1220,7 +1401,8 @@ end
     rd_data_last[m]  = (rd_beat_count[m] == mshr[i].arlen);  // last when count hits arlen
     rd_data_id[m]    = mshr[i].axi_id;
     rd_resp[m]       = mshr[i].resp_code;
-    rd_cache_data[m] = data_array[mshr[i].index][mshr[i].way][cur_word];
+    rd_cache_data[m] = mshr[i].alloc ? data_array[mshr[i].index][mshr[i].way][cur_word]
+                                     : mshr[i].wdata_buf[cur_word];   // forwarded read
 
     $display("[%0t] RGEN(miss): master=%0d beat=%0d/%0d word=%0d rdata=0x%0h rlast=%0b",$time, m, rd_beat_count[m], mshr[i].arlen, cur_word, rd_cache_data[m], rd_data_last[m]);
   end
@@ -1301,18 +1483,22 @@ end
   end
 
   // =========================================================================
-  // UNSUPPORTED AxCACHE
+  // UNSUPPORTED BURST
   //
-  // Every request is handled as write back, read and write allocate. There is no
-  // path around the cache, so any other attribute is reported and not hidden.
+  // The cache and the MSHR data buffer hold one line, so a request must be INCR
+  // and stay inside one line. Anything else is reported and not hidden.
   // =========================================================================
   always_ff @(posedge aclk) begin
     if (aresetn) begin
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
-        if (cache_awvalid[m] && cache_awready[m] && !wr_policy[m].write_back)
-          $error("AWCACHE=4'b%b on port %0d is not write back : the fabric has no bypass and caches it", cache_awcache[m], m);
-        if (cache_arvalid[m] && cache_arready[m] && !rd_policy[m].write_back)
-          $error("ARCACHE=4'b%b on port %0d is not write back : the fabric has no bypass and caches it", cache_arcache[m], m);
+        if (cache_awvalid[m] && cache_awready[m] &&
+            (cache_awburst[m] != 2'b01 || int'(wr_word_idx[m]) + int'(cache_awlen[m]) >= WORDS_PER_LINE))
+          $error("Write on port %0d is not an INCR burst inside one line : addr=%0h len=%0d burst=%0b",
+                 m, cache_awaddr[m], cache_awlen[m], cache_awburst[m]);
+        if (cache_arvalid[m] && cache_arready[m] &&
+            (cache_arburst[m] != 2'b01 || int'(rd_word_idx[m]) + int'(cache_arlen[m]) >= WORDS_PER_LINE))
+          $error("Read on port %0d is not an INCR burst inside one line : addr=%0h len=%0d burst=%0b",
+                 m, cache_araddr[m], cache_arlen[m], cache_arburst[m]);
       end
     end
   end

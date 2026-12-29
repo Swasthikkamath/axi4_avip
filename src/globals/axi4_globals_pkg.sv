@@ -181,8 +181,13 @@ package axi4_globals_pkg;
     WRITE_OTHER_ALLOCATE,
     WRITE_ALLOCATE
 `ifdef AXI_MODE_b2b
-    // The only attribute value the fabric cache is driven with, 4'b1111
-    ,WRITE_BACK_ALLOCATE = 4'b1111
+    // Cacheable values, for the cache of the fabric. A write allocates when bit 3 is set
+    ,WRITE_THROUGH_NO_ALLOCATE         = 4'b0110
+    ,WRITE_BACK_NO_ALLOCATE            = 4'b0111
+    ,WRITE_THROUGH_WRITE_ALLOCATE      = 4'b1010
+    ,WRITE_BACK_WRITE_ALLOCATE         = 4'b1011
+    ,WRITE_THROUGH_READ_WRITE_ALLOCATE = 4'b1110
+    ,WRITE_BACK_ALLOCATE               = 4'b1111
 `endif
   } awcache_e;
 
@@ -194,8 +199,13 @@ package axi4_globals_pkg;
     READ_OTHER_ALLOCATE,
     READ_ALLOCATE
 `ifdef AXI_MODE_b2b
-    // The only attribute value the fabric cache is driven with, 4'b1111
-    ,READ_BACK_ALLOCATE = 4'b1111
+    // Cacheable values, for the cache of the fabric. A read allocates when bit 2 is set
+    ,READ_THROUGH_READ_ALLOCATE       = 4'b0110
+    ,READ_BACK_READ_ALLOCATE          = 4'b0111
+    ,READ_THROUGH_NO_ALLOCATE         = 4'b1010
+    ,READ_BACK_NO_ALLOCATE            = 4'b1011
+    ,READ_THROUGH_READ_WRITE_ALLOCATE = 4'b1110
+    ,READ_BACK_ALLOCATE               = 4'b1111
 `endif
   } arcache_e;
 

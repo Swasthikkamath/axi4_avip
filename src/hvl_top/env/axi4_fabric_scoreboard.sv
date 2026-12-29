@@ -125,11 +125,28 @@ typedef struct {
   bit rlast_seen;
   bit [ADDRESS_WIDTH-1:0] wb_addr;
 
+   // ---------------- AxCACHE, same meaning as in the cache controller ----------
+   bit fwd;          // the request goes to the slave as the master sent it
+   bit fwd_done;     // forwarded write answered by the slave
+   bit alloc;        // the line is filled into way
+   bit inval;        // way holds a copy that is dropped
+   bit update;       // way holds a copy that also takes the write data
+
    axi_cache_policy_s policy;
 
 } scb_mshr_t;
 
   scb_mshr_t scb_mshr[MAX_MSHR];
+
+  // Request of the master behind each MSHR, for the checks on forwarded traffic
+  axi4_master_tx scb_mshr_tx[MAX_MSHR];
+
+  // Write data beats of the forwarded write in progress per slave
+  axi4_slave_tx scb_fwd_wdata[NO_OF_SLAVES];
+
+  // Time an MSHR released the way. The fabric still sees the way as taken in the
+  // cycle of the last response handshake
+  time l3_way_release_time[L3_NUM_CACHE_SETS][L3_CACHE_ASSOCIATIVITY];
 
   //Active R-channel tracking per slave
   int  active_r_mshr[NO_OF_SLAVES];
@@ -373,8 +390,18 @@ typedef struct {
     input bit [ADDRESS_WIDTH-1:0] addr,
     input int master,
     input int txn_id,
-    input bit is_write
+    input bit is_write,
+    input bit fwd,
+    input bit alloc,
+    input bit inval,
+    input bit update,
+    input int hit_way
   );
+
+  // Write to a slave that is a forwarded write and not a write back
+  extern virtual function bit scb_is_fwd_write(input int i);
+  extern virtual function void scb_fwd_write_to_memory(input int i);
+  extern virtual task scb_check_fwd_write_data(input int i, input int slave_id, input axi4_slave_tx beat_tx);
   
   extern virtual function int scb_find_existing_mshr(
     input bit [ADDRESS_WIDTH-1:0] addr
@@ -455,6 +482,10 @@ typedef struct {
     bit [3:0] axcache,
     bit is_read
   );
+
+  // 1 when a miss with this attribute reads or writes the whole line at the slave,
+  // 0 when the request itself is forwarded
+  extern virtual function bit axi_line_access(bit [3:0] axcache, bit is_read);
   
  // Comparison tasks
  extern virtual task axi4_write_address_comparison(input axi4_master_tx exp_tx, input axi4_slave_tx act_tx, input int master_id, input int slave_id);
@@ -568,7 +599,7 @@ begin
       start_addr = SLAVE_START_ADDR[i];
       end_addr   = SLAVE_END_ADDR[i];
 
-      for(addr = 0; addr < 8192; addr++) begin
+      for(addr = 0; addr < NO_OF_SLAVES*(2**SLAVE_MEMORY_SIZE); addr++) begin
         if(addr < 4096)
           referenceData[i][addr] = {4'hA, addr[3:0]};
         else
@@ -576,7 +607,7 @@ begin
       end
 
       `uvm_info("SCB_REFMEM_INIT",
-        $sformatf("Slave[%0d] referenceData seeded: 0x%0h - 0x%0h (range 0-8191, split at 4096)",
+        $sformatf("Slave[%0d] referenceData seeded: 0x%0h - 0x%0h (whole address map, split at 4096)",
                   i, start_addr, end_addr),
         UVM_LOW)
     end
@@ -661,6 +692,7 @@ function void axi4_scoreboard::init_l3_cache_model();
       end
 
       l3_lru_counter[s][w] = 0;
+      l3_way_release_time[s][w] = '1;
     end
   end
 
@@ -724,8 +756,8 @@ function axi4_scoreboard::axi_cache_policy_s axi4_scoreboard::axi_decode_cache_p
     return p;
   end
 
-  // NON CACHEABLE NORMAL
-  if(axcache[3:2] == 2'b00 && axcache[1:0] == 2'b00) begin
+  // NON CACHEABLE NORMAL, and the reserved values (cacheable but not modifiable)
+  if(axcache[3:2] == 2'b00 || !axcache[1]) begin
     p.cacheable = 0;
     return p;
   end
@@ -755,6 +787,18 @@ function axi4_scoreboard::axi_cache_policy_s axi4_scoreboard::axi_decode_cache_p
 
 endfunction 
 
+//=============================================================================
+// Function: axi_line_access
+// A read miss without allocate, a write through, a write miss without allocate and
+// every device or non cacheable request reach the slave unchanged.
+//=============================================================================
+function bit axi4_scoreboard::axi_line_access(bit [3:0] axcache, bit is_read);
+  axi_cache_policy_s policy;
+  policy = axi_decode_cache_policy(axcache, is_read);
+  if(is_read)
+    return policy.cacheable && policy.read_allocate;
+  return policy.write_back && policy.write_allocate;
+endfunction : axi_line_access
 
 //=============================================================================
 // Function: l3_cache_decode_address
@@ -793,13 +837,9 @@ function bit axi4_scoreboard::l3_cache_lookup(
   $display("[LOOKUP_ENTRY] time=%0t addr=0x%0h device=%0b cacheable=%0b read_allocate=%0b write_allocate=%0b",
     $time, addr, policy.device, policy.cacheable, policy.read_allocate, policy.write_allocate);
 
-  // AXI4 RULE — Device or Non-cacheable bypass
-  if(policy.device || !policy.cacheable)
-    return 0;
-
-  // AXI4 RULE — no lookup if allocate bits = 00
-  if(!policy.read_allocate && !policy.write_allocate)
-    return 0;
+  // Every request looks for its line, whatever its attribute is. A request without
+  // allocate can hit a line that another request brought in, and a non cacheable
+  // request has to find a copy to write it back and drop it.
 
   // Address decode
   l3_cache_decode_address(addr, tag, index, offset);
@@ -864,7 +904,7 @@ function int unsigned axi4_scoreboard::l3_find_lru_way(int unsigned set_index);
   end
   // Prefer INVALID ways (fast allocation, no eviction)
   for(int w = 0; w < L3_CACHE_ASSOCIATIVITY; w++) begin
-    if(l3_cache[set_index][w].state == L3_INVALID) begin
+    if(l3_cache[set_index][w].state == L3_INVALID && l3_way_release_time[set_index][w] != $time) begin
       `uvm_info("L3_INAVLID_WAY_LOOP",
         $sformatf("Set=%0d | Selected INVALID way=%0d", set_index, w),
         UVM_LOW)
@@ -874,7 +914,8 @@ function int unsigned axi4_scoreboard::l3_find_lru_way(int unsigned set_index);
 
   // Choose true LRU among CLEAN/DIRTY, NEVER select FILLING ways
   for(int w = 0; w < L3_CACHE_ASSOCIATIVITY; w++) begin
-    if(l3_cache[set_index][w].state != L3_FILLING && !line_has_active_mshr(set_index, w)) begin
+    if(l3_cache[set_index][w].state != L3_FILLING && l3_cache[set_index][w].state != L3_INVALID &&
+       l3_way_release_time[set_index][w] != $time && !line_has_active_mshr(set_index, w)) begin
       if(l3_lru_counter[set_index][w] >= max_lru) begin
         max_lru    = l3_lru_counter[set_index][w];
         victim_way = w;
@@ -1055,7 +1096,12 @@ function int axi4_scoreboard::scb_allocate_mshr(
     input bit [ADDRESS_WIDTH-1:0] addr,
     input int                    master,
     input int                    txn_id,
-    input bit                    is_write);
+    input bit                    is_write,
+    input bit                    fwd,
+    input bit                    alloc,
+    input bit                    inval,
+    input bit                    update,
+    input int                    hit_way);
 
   int                      idx;
   int                      slave;
@@ -1075,7 +1121,8 @@ function int axi4_scoreboard::scb_allocate_mshr(
   end
 
   l3_cache_decode_address(addr, tag, index, offset);
-  way       = l3_find_lru_way(index);
+  // Victim for a refill, the copy that was found for a drop or an update, else none
+  way       = alloc ? int'(l3_find_lru_way(index)) : ((inval || update) ? hit_way : -1);
   slave     = get_slave_index(addr);
   line_base = get_line_base_addr(addr);
 
@@ -1090,18 +1137,13 @@ function int axi4_scoreboard::scb_allocate_mshr(
     if(!scb_mshr[i].valid) begin
       $display("[MSHR_SLOT_FOUND] time=%0t master=%0d addr=0x%0h slot=%0d",$time, master, addr, i);
       scb_mshr[i].needs_writeback =
-        (l3_cache[index][way].valid &&
+        ((alloc || inval) &&
+         l3_cache[index][way].valid &&
          l3_cache[index][way].state == L3_DIRTY);
-    `uvm_info("MSHR_DEBUG",
-  $sformatf("set=%0d way=%0d | mshr_index=%0d | cache_valid=%0d state=%0d | needs_writeback=%0d",
-    index,
-    way,
-    i,
-    l3_cache[index][way].valid,
-    l3_cache[index][way].state,
-    scb_mshr[i].needs_writeback
-  ),
-  UVM_LOW)
+      `uvm_info("MSHR_DEBUG",
+        $sformatf("set=%0d way=%0d | mshr_index=%0d | needs_writeback=%0d fwd=%0b alloc=%0b inval=%0b update=%0b",
+                  index, way, i, scb_mshr[i].needs_writeback, fwd, alloc, inval, update),
+        UVM_LOW)
 
       scb_mshr[i].valid       = 1;
       scb_mshr[i].done        = 0;
@@ -1111,6 +1153,12 @@ function int axi4_scoreboard::scb_allocate_mshr(
       scb_mshr[i].master      = master;
       scb_mshr[i].txn_id      = txn_id;
       scb_mshr[i].is_write    = is_write;   
+      scb_mshr[i].fwd         = fwd;
+      scb_mshr[i].fwd_done    = 0;
+      scb_mshr[i].alloc       = alloc;
+      scb_mshr[i].inval       = inval;
+      scb_mshr[i].update      = update;
+      scb_mshr[i].expected_beats = WORDS_PER_LINE;
       scb_mshr[i].slave       = slave;
       scb_mshr[i].index       = index;
       scb_mshr[i].way         = way;
@@ -1133,8 +1181,12 @@ function int axi4_scoreboard::scb_allocate_mshr(
         l3_writeback_to_memory(index, way, scb_mshr[i].wb_slave);
       end
         
-      l3_set_line_state(index, way, L3_FILLING);
-      l3_cache[index][way].tag = tag; 
+      // The way is not available until this MSHR is released. An updated copy
+      // keeps its state, the fabric only adds the written bytes to it
+      if(alloc || inval) begin
+        l3_set_line_state(index, way, L3_FILLING);
+        l3_cache[index][way].tag = tag; 
+      end
 
      $display("[SCB_MSHR_ALLOC] time=%0t mshr=%0d master=%0d addr=0x%0h index=%0d tag=0x%0h way=%0d is_write=%0b needs_wb=%0b slave=%0d", $time, i, master, addr, index, tag, way, is_write,scb_mshr[i].needs_writeback, slave);
 
@@ -1270,7 +1322,10 @@ function void axi4_scoreboard::scb_release_mshr(
     base = scb_mshr[i].start_word;
 
     // Apply buffered writes after refill
-  if(scb_mshr[i].wbeat_count > 0) begin
+  // A forwarded write changes a copy only after an OKAY of the slave
+  if(scb_mshr[i].wbeat_count > 0 &&
+     (scb_mshr[i].alloc || scb_mshr[i].update) &&
+     !(scb_mshr[i].fwd && scb_mshr[i].resp_code != 2'b00)) begin
    $display("[SCB_WRITE_MERGE_START] time=%0t mshr=%0d master=%0d set=%0d way=%0d line=0x%0h wbeat_count=%0d — merging wbuf into refilled line",$time, i, scb_mshr[i].master, set, way,scb_mshr[i].line_addr, scb_mshr[i].wbeat_count);
 
    // Apply buffered writes after refill
@@ -1315,13 +1370,21 @@ function void axi4_scoreboard::scb_release_mshr(
    end
   end
 
-   // Update line state
-   if(scb_mshr[i].wbeat_count > 0)
-      l3_set_line_state(set, way, L3_DIRTY);
-   else
-      l3_set_line_state(set, way, L3_CLEAN);
+   // Update line state. A copy updated by a write through keeps its state
+   if(scb_mshr[i].inval)
+      l3_set_line_state(set, way, L3_INVALID);
+   else if(scb_mshr[i].alloc) begin
+      if(scb_mshr[i].fwd && scb_mshr[i].resp_code != 2'b00)
+        l3_set_line_state(set, way, L3_INVALID);   // refused by the slave, never refilled
+      else if(scb_mshr[i].wbeat_count > 0 && !scb_mshr[i].fwd)
+        l3_set_line_state(set, way, L3_DIRTY);
+      else
+        l3_set_line_state(set, way, L3_CLEAN);     // write through data is already in the slave
+   end
+   if(way >= 0)
+      l3_way_release_time[set][way] = $time;
   
-  $display("[SCB_LINE_FINAL] time=%0t mshr=%0d set=%0d way=%0d tag=0x%0h state=%0s",$time, i, set, way,scb_mshr[i].tag,(scb_mshr[i].wbeat_count > 0) ? "DIRTY" : "CLEAN");
+  $display("[SCB_LINE_FINAL] time=%0t mshr=%0d set=%0d way=%0d tag=0x%0h state=%0s",$time, i, set, way,scb_mshr[i].tag,(way >= 0) ? l3_cache[set][way].state.name() : "NOT CACHED");
 
    // Release slave refill ownership
     s = scb_mshr[i].slave;
@@ -1334,8 +1397,66 @@ function void axi4_scoreboard::scb_release_mshr(
    $display("[SCB_MSHR_CLEAR] time=%0t mshr=%0d master=%0d slave=%0d set=%0d way=%0d line=0x%0h is_write=%0b wbeat_count=%0d resp=0x%0h",$time, i,scb_mshr[i].master,scb_mshr[i].slave,scb_mshr[i].index,scb_mshr[i].way,scb_mshr[i].line_addr,scb_mshr[i].is_write,scb_mshr[i].wbeat_count,scb_mshr[i].resp_code);
      
     scb_mshr[i] = '{default:0};
+    scb_mshr_tx[i] = null;
 
 endfunction : scb_release_mshr
+
+//=============================================================================
+// Function: scb_is_fwd_write
+// 1 when the next write of this MSHR to the slave is the forwarded write. Its data
+// has to be complete, and a dirty line in its way has to be written back before.
+//=============================================================================
+function bit axi4_scoreboard::scb_is_fwd_write(input int i);
+  return scb_mshr[i].valid && scb_mshr[i].is_write && scb_mshr[i].fwd &&
+         !scb_mshr[i].fwd_done && scb_mshr[i].wlast_seen && scb_mshr[i].wb_done;
+endfunction : scb_is_fwd_write
+
+//=============================================================================
+// Function: scb_fwd_write_to_memory
+// The slave accepted a forwarded write, so the reference memory takes its bytes
+//=============================================================================
+function void axi4_scoreboard::scb_fwd_write_to_memory(input int i);
+  longint beat_addr;
+  for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
+    beat_addr = longint'(scb_mshr[i].line_addr) + (scb_mshr[i].start_word + b) * AXI_DATA_BYTES;
+    for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
+      if(scb_mshr[i].wstrb_buf[b][lane])
+        referenceData[scb_mshr[i].slave][beat_addr + lane] = scb_mshr[i].wdata_buf[b][8*lane +: 8];
+  end
+endfunction : scb_fwd_write_to_memory
+
+//=============================================================================
+// Task: scb_check_fwd_write_data
+// Collects the beats of a forwarded write at the slave and compares the burst with
+// the data the master sent
+//=============================================================================
+task axi4_scoreboard::scb_check_fwd_write_data(input int i, input int slave_id, input axi4_slave_tx beat_tx);
+  axi4_master_tx exp_tx;
+  int            beats;
+
+  if(scb_fwd_wdata[slave_id] == null)
+    scb_fwd_wdata[slave_id] = axi4_slave_tx::type_id::create("scb_fwd_wdata");
+  scb_fwd_wdata[slave_id].wdata.push_back(beat_tx.wdata[0]);
+  scb_fwd_wdata[slave_id].wstrb.push_back(beat_tx.wstrb[0]);
+  if(!beat_tx.wlast)
+    return;
+
+  scb_fwd_wdata[slave_id].wlast = 1;
+  beats = scb_fwd_wdata[slave_id].wdata.size();
+  if(beats != scb_mshr[i].wbeat_count)
+    `uvm_error("FWD_WLAST_COUNT", $sformatf("S[%0d] MSHR[%0d] forwarded write WLAST after %0d beats expected %0d", slave_id, i, beats, scb_mshr[i].wbeat_count))
+  else begin
+    $cast(exp_tx, scb_mshr_tx[i].clone());
+    exp_tx.wdata.delete();
+    exp_tx.wstrb.delete();
+    for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
+      exp_tx.wdata.push_back(scb_mshr[i].wdata_buf[b]);
+      exp_tx.wstrb.push_back(scb_mshr[i].wstrb_buf[b]);
+    end
+    axi4_write_data_comparison(exp_tx, scb_fwd_wdata[slave_id], scb_mshr[i].master, slave_id);
+  end
+  scb_fwd_wdata[slave_id] = null;
+endtask : scb_check_fwd_write_data
 
     
 //==========================================================================
@@ -1354,6 +1475,8 @@ function void axi4_scoreboard::l3_handle_read_request(
   bit [L3_TAG_BITS-1:0] tag;           // Used for,
   bit [L3_INDEX_BITS-1:0] index;       //  - Address breakdown
   bit [L3_OFFSET_BITS-1:0] offset;     //  - LRU updates
+  bit found;                           // the line is in the cache
+  bit alloc;                           // the read fills the line into the cache
   
   int mshr_id; // If miss -> we allocate an MSHR entry.
 
@@ -1367,31 +1490,20 @@ function void axi4_scoreboard::l3_handle_read_request(
   policy = axi_decode_cache_policy(m_tx.arcache, 1);
   
   // ------------------------------------------------------------------------------
-  // 2. Device / Non-cacheable
-  // ------------------------------------------------------------------------------
-  // Purpose: Bypasses L3 for Device or Non-cacheable traffic per AXI rules.
-  // Prevents state side-effects: No MSHR allocation, LRU updates, or counter increments.
-  if(policy.device || !policy.cacheable) begin
-    `uvm_info("L3_READ_BYPASS",
-      $sformatf("M[%0d] Addr=0x%0h Non-cacheable",
-                master_id, m_tx.araddr),
-      UVM_MEDIUM)
-    return;
-  end
-  
-  // ------------------------------------------------------------------------------
-  // 3. Decode address
+  // 2. Decode address
   // ------------------------------------------------------------------------------
   // Purpose: Splits raw address into Tag, Index, and Offset fields.
   // Necessary for set-associative indexing and byte-level offset tracking.
   l3_cache_decode_address(m_tx.araddr, tag, index, offset);
 
   // ------------------------------------------------------------------------------
-  // 4. Lookup
+  // 3. Lookup
   // ------------------------------------------------------------------------------
   // Purpose: Validates Tag match against active lines (checks Valid, Filling, and Lock states).
   // Determines if the transaction is a HIT or requires a MISS/Bypass flow.
-  if(l3_cache_lookup(m_tx.araddr, policy, hit_way, state)) begin : L3_READ_HIT
+  // A device or non cacheable read never takes its data from the cache.
+  found = l3_cache_lookup(m_tx.araddr, policy, hit_way, state);
+  if(found && policy.cacheable) begin : L3_READ_HIT
     // ================= READ HIT =================
     expected_hit = 1;
 
@@ -1409,14 +1521,22 @@ function void axi4_scoreboard::l3_handle_read_request(
     // ================= READ MISS =================
     expected_hit = 0;
 
-    l3_read_misses_per_master[master_id]++;
-    l3_total_read_misses++;
+    if(policy.cacheable) begin
+      l3_read_misses_per_master[master_id]++;
+      l3_total_read_misses++;
+    end
+    alloc = policy.cacheable && policy.read_allocate;
 
     mshr_id = scb_allocate_mshr(
                 m_tx.araddr,   // addr
                 master_id,     // master
                 m_tx.arid,     // txn_id
-                0              // is_write=0 for reads
+                0,             // is_write=0 for reads
+                !alloc,        // fwd
+                alloc,         // alloc
+                found,         // inval, a copy only survives a cacheable read
+                0,             // update
+                hit_way
               );
 
     if(mshr_id == -1) begin
@@ -1426,10 +1546,15 @@ function void axi4_scoreboard::l3_handle_read_request(
       return;
     end
 
+    $cast(scb_mshr_tx[mshr_id], m_tx.clone());
+    // A forwarded read brings its own beats, a refill the whole line
+    if(!alloc)
+      scb_mshr[mshr_id].expected_beats = m_tx.arlen + 1;
+
     `uvm_info("L3_READ_MISS",
-      $sformatf("M[%0d] MISS Set=%0d Addr=0x%0h → MSHR[%0d]",
-                master_id, index,
-                m_tx.araddr, mshr_id),
+      $sformatf("M[%0d] %s Set=%0d Addr=0x%0h ARCACHE=0x%0h → MSHR[%0d]",
+                master_id, alloc ? "MISS" : "FORWARD", index,
+                m_tx.araddr, m_tx.arcache, mshr_id),
       UVM_MEDIUM)
   end : L3_READ_MISS
   
@@ -1451,21 +1576,19 @@ function void axi4_scoreboard::l3_handle_write_request(
   bit [L3_TAG_BITS-1:0]   tag;
   bit [L3_INDEX_BITS-1:0] index;
   bit [L3_OFFSET_BITS-1:0] offset;
+  bit found;      // the line is in the cache
 
   $display("[WR_REQ_ENTRY] time=%0t master=%0d addr=0x%0h slave=%0d", $time, master_id, m_tx.awaddr, slave_idx);
 
   policy = axi_decode_cache_policy(m_tx.awcache, 0);
   $display("[WR_POLICY] time=%0t master=%0d addr=0x%0h device=%0b cacheable=%0b write_allocate=%0b",$time, master_id, m_tx.awaddr,policy.device, policy.cacheable, policy.write_allocate);
-  // bypass
-  if(policy.device || !policy.cacheable)
-    return;
-
   l3_cache_decode_address(m_tx.awaddr, tag, index, offset);
 
   //--------------------------------------------
-  // WRITE HIT
+  // WRITE HIT, the line alone takes the data
   //--------------------------------------------
-  if(l3_cache_lookup(m_tx.awaddr, policy, hit_way, state)) begin
+  found = l3_cache_lookup(m_tx.awaddr, policy, hit_way, state);
+  if(found && policy.write_back) begin
 
     scb_wr_hit[slave_idx].valid      = 1;
     scb_wr_hit[slave_idx].master     = master_id;
@@ -1484,16 +1607,25 @@ function void axi4_scoreboard::l3_handle_write_request(
 
   end
   //--------------------------------------------
-  // WRITE MISS
+  // WRITE MISS, WRITE THROUGH AND FORWARDED WRITE
   //--------------------------------------------
   else begin
     int mshr_id;
+    bit alloc;
+    bit fwd;
+    alloc = !found && policy.cacheable && policy.write_allocate;
+    fwd   = !alloc || policy.write_through;
     $display("[WR_MISS_PATH] time=%0t master=%0d addr=0x%0h calling scb_allocate_mshr",$time, master_id, m_tx.awaddr);
     mshr_id = scb_allocate_mshr(
       m_tx.awaddr,
       master_id,
       m_tx.awid,
-      1
+      1,                                    // is_write
+      fwd,
+      alloc,
+      found && !policy.cacheable,           // inval
+      found && policy.write_through,        // update
+      hit_way
     );
 
     if(mshr_id == -1) begin
@@ -1501,12 +1633,21 @@ function void axi4_scoreboard::l3_handle_write_request(
       return;
     end
 
-    l3_write_misses_per_master[master_id]++;
-    l3_total_write_misses++;
+    $cast(scb_mshr_tx[mshr_id], m_tx.clone());
+
+    if(found && policy.write_through) begin
+      l3_write_hits_per_master[master_id]++;
+      l3_total_write_hits++;
+      l3_update_lru(index, hit_way);
+    end
+    else if(policy.cacheable) begin
+      l3_write_misses_per_master[master_id]++;
+      l3_total_write_misses++;
+    end
 
     `uvm_info("L3_WRITE_MISS",
-      $sformatf("M[%0d] MISS Addr=0x%0h → MSHR[%0d]",
-        master_id, m_tx.awaddr, mshr_id),
+      $sformatf("M[%0d] %s Addr=0x%0h AWCACHE=0x%0h → MSHR[%0d]",
+        master_id, fwd ? "FORWARD" : "MISS", m_tx.awaddr, m_tx.awcache, mshr_id),
       UVM_MEDIUM)
   end
 
@@ -2004,8 +2145,8 @@ end
 //===========================================================================
 // WRITE ADDRESS PATH - Slave Side
 //
-// Slave AW = writeback evictions ONLY.
-// No master write matching here.
+// Slave AW = write back of a dirty line, or a write the fabric forwards because of
+// its AWCACHE.
 //===========================================================================
 
 foreach(axi4_slave_write_address_analysis_fifo[i]) begin
@@ -2061,6 +2202,19 @@ foreach(axi4_slave_write_address_analysis_fifo[i]) begin
             found = 1;
             break;
           end
+        end
+      end
+
+      //=================================================================
+      // 3. ELSE A FORWARDED WRITE, matched by line and compared in full
+      //=================================================================
+      for(int i = 0; i < MAX_MSHR && !found; i++) begin
+        if(scb_is_fwd_write(i) && scb_mshr[i].slave == s_idx &&
+           scb_mshr[i].line_addr == get_line_base_addr(s_write_addr_tx.awaddr)) begin
+          axi4_write_address_comparison(scb_mshr_tx[i], s_write_addr_tx, scb_mshr[i].master, s_idx);
+          scb_wb_mshr[s_idx] = i;
+          ->slave_write_addr_granted[s_idx];
+          found = 1;
         end
       end
 
@@ -2163,7 +2317,7 @@ end
 
 
 //===========================================================================
-// WRITE DATA PATH - Slave Side (Writeback Only)
+// WRITE DATA PATH - Slave Side (write back or forwarded write)
 //===========================================================================
 
 foreach(axi4_slave_write_data_analysis_fifo[i]) begin
@@ -2201,6 +2355,11 @@ foreach(axi4_slave_write_data_analysis_fifo[i]) begin
         found = scb_mshr[wb_mshr_idx].valid           &&
                 scb_mshr[wb_mshr_idx].needs_writeback &&
                 !scb_mshr[wb_mshr_idx].wb_done;
+      end
+
+      if(wb_mshr_idx != -1 && scb_is_fwd_write(wb_mshr_idx)) begin
+        scb_check_fwd_write_data(wb_mshr_idx, s_idx, s_write_data_tx);
+        continue;
       end
 
       if(!found) begin
@@ -2372,6 +2531,11 @@ foreach(axi4_master_write_response_analysis_fifo[i]) begin
                       m_idx, s_idx, m_write_resp_tx.bid, mshr_idx))
         end
 
+        // The response of a forwarded write is the response of the slave
+        if(scb_mshr[mshr_idx].fwd && scb_mshr[mshr_idx].resp_code != m_write_resp_tx.bresp) begin
+          `uvm_error("FWD_BRESP_MISMATCH", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: master BRESP=0x%0h but slave answered 0x%0h", m_idx, s_idx, m_write_resp_tx.bid, mshr_idx, m_write_resp_tx.bresp, scb_mshr[mshr_idx].resp_code))
+        end
+
         // Store BRESP code — scb_release_mshr uses it for LRU update
         scb_mshr[mshr_idx].resp_code = m_write_resp_tx.bresp;
 
@@ -2463,6 +2627,25 @@ end
       end
 
 
+
+      //=================================================================
+      // FORWARDED WRITE BRESP
+      //=================================================================
+      if(!found && scb_wb_mshr[s_idx] != -1 && scb_is_fwd_write(scb_wb_mshr[s_idx])) begin
+        int fi;
+        fi = scb_wb_mshr[s_idx];
+        scb_wb_mshr[s_idx] = -1;
+        axi4_write_response_comparison(scb_mshr_tx[fi], s_write_resp_tx, scb_mshr[fi].master, s_idx);
+        scb_mshr[fi].fwd_done  = 1;
+        scb_mshr[fi].resp_code = s_write_resp_tx.bresp;
+        // OKAY or EXOKAY : the slave has the data
+        if(!s_write_resp_tx.bresp[1])
+          scb_fwd_write_to_memory(fi);
+        // With allocate the refill still follows, but only after an OKAY
+        if(!scb_mshr[fi].alloc || s_write_resp_tx.bresp != 2'b00)
+          scb_mshr[fi].done = 1;
+        found = 1;
+      end
 
       if(!found) begin
         `uvm_error("SLV_BRESP_UNEXPECTED", $sformatf("S[%0d] BID=0x%0h BRESP=0x%0h: received unexpected slave-side BRESP — no active writeback MSHR matches.", s_idx, s_write_resp_tx.bid, s_write_resp_tx.bresp))
@@ -2597,6 +2780,10 @@ end
       int master_id;
       bit found;
       bit mshr_found;      // ADD: track MSHR binding result
+      bit is_write_refill;
+      bit [L3_TAG_BITS-1:0]    chk_tag;
+      bit [L3_INDEX_BITS-1:0]  chk_index;
+      bit [L3_OFFSET_BITS-1:0] chk_offset;
 
       axi4_slave_read_address_analysis_fifo[s_idx].get(s_read_addr_tx);
       axi4_slave_tx_araddr_count[s_idx]++;
@@ -2608,7 +2795,19 @@ end
                UVM_MEDIUM)
 
       found = 0;
-      if(pending_read_txns[s_idx].exists(s_read_addr_tx.arid)) begin
+      // Refill of a write miss first : a read with the same ID can be pending on the
+      // same slave, and this address must not be compared with that read
+      is_write_refill = 0;
+      l3_cache_decode_address(s_read_addr_tx.araddr, chk_tag, chk_index, chk_offset);
+      for(int m = 0; m < MAX_MSHR; m++) begin
+        if(scb_mshr[m].valid && scb_mshr[m].is_write && scb_mshr[m].alloc &&
+           scb_mshr[m].index == chk_index && scb_mshr[m].tag == chk_tag) begin
+          is_write_refill = 1;
+          break;
+        end
+      end
+
+      if(!is_write_refill && pending_read_txns[s_idx].exists(s_read_addr_tx.arid)) begin
         if(pending_read_txns[s_idx][s_read_addr_tx.arid].size() > 0) begin
           pending_tx = pending_read_txns[s_idx][s_read_addr_tx.arid][0];
           master_id  = pending_tx.master_id;
@@ -2633,22 +2832,6 @@ end
         // write-miss refill (DUT reading old line before merging write).
         // Those never get pushed into pending_read_txns[], so absence
         // there is expected and NOT an error.
-        bit is_write_refill;
-        bit [L3_TAG_BITS-1:0]    chk_tag;
-        bit [L3_INDEX_BITS-1:0]  chk_index;
-        bit [L3_OFFSET_BITS-1:0] chk_offset;
-        is_write_refill = 0;
-
-        l3_cache_decode_address(s_read_addr_tx.araddr, chk_tag, chk_index, chk_offset);
-
-        for(int m = 0; m < MAX_MSHR; m++) begin
-          if(scb_mshr[m].valid && scb_mshr[m].is_write &&
-             scb_mshr[m].index == chk_index && scb_mshr[m].tag == chk_tag) begin
-            is_write_refill = 1;
-            break;
-          end
-        end
-
         if(!is_write_refill) begin
           `uvm_error("RD_ADDR_NO_MATCH", $sformatf("S[%0d] received ARID=0x%0h but no pending transaction", s_idx, s_read_addr_tx.arid))
         end else begin
@@ -2675,6 +2858,8 @@ end
             !scb_mshr[m].ar_sent     &&
             scb_mshr[m].slave == s_idx &&
             scb_mshr[m].wb_done      &&
+            (!scb_mshr[m].is_write || (scb_mshr[m].alloc &&
+                                       (!scb_mshr[m].fwd || scb_mshr[m].fwd_done))) &&
             scb_mshr[m].index == ar_index &&
             scb_mshr[m].tag   == ar_tag) begin
            
@@ -2866,7 +3051,9 @@ end
 
       mshr_id = active_r_mshr[s_idx];
 
-      if(s_read_data_tx.rresp != 2'b00) begin
+      // EXOKAY is legal for a forwarded exclusive read
+      if(s_read_data_tx.rresp != 2'b00 &&
+         !(s_read_data_tx.rresp == 2'b01 && scb_mshr[mshr_id].fwd)) begin
         scb_mshr[mshr_id].resp_code = s_read_data_tx.rresp;
         `uvm_error("REFILL_RRESP_ERROR",
           $sformatf("S[%0d] MSHR[%0d] beat=%0d RRESP=0x%0h",
@@ -2881,12 +3068,12 @@ end
       if(s_read_data_tx.rlast) begin
 
         // Beat count validation
-        if(scb_mshr[mshr_id].beat_count != WORDS_PER_LINE) begin
+        if(scb_mshr[mshr_id].beat_count != scb_mshr[mshr_id].expected_beats) begin
           `uvm_error("REFILL_BEAT_COUNT",
             $sformatf("S[%0d] MSHR[%0d] RLAST after %0d beats expected %0d",
                       s_idx, mshr_id,
                       scb_mshr[mshr_id].beat_count,
-                      WORDS_PER_LINE))
+                      scb_mshr[mshr_id].expected_beats))
         end
 
         // Snapshot fields — needed for cache fill below
@@ -2914,9 +3101,12 @@ end
 
         $display("[SCB_REFILL_COMPLETE] time=%0t mshr=%0d slave=%0d set=%0d way=%0d line=0x%0h beats=%0d is_write=%0b wlast_seen=%0b",$time, mshr_id, s_idx,scb_mshr[mshr_id].index,scb_mshr[mshr_id].way,scb_mshr[mshr_id].line_addr,scb_mshr[mshr_id].beat_count,scb_mshr[mshr_id].is_write,scb_mshr[mshr_id].wlast_seen);
 
-        // Fill scoreboard cache from referenceData only on success
+        // Fill scoreboard cache from referenceData only on success, and not for a
+        // forwarded read, which leaves nothing in the cache
         // MSHR is NOT released here — master R data path owns release
-        if(snap_resp_code == 2'b00) begin
+        if(!scb_mshr[mshr_id].alloc) begin
+          `uvm_info("FWD_READ_COMPLETE", $sformatf("S[%0d] MSHR[%0d] forwarded read complete, line=0x%0h not cached", s_idx, mshr_id, line_base), UVM_MEDIUM)
+        end else if(snap_resp_code == 2'b00) begin
 
             for(int byte_i = 0; byte_i < L3_CACHE_LINE_SIZE_BYTES; byte_i++) begin
               if(referenceData[s_idx].exists(line_base + byte_i))
@@ -2949,11 +3139,14 @@ task axi4_scoreboard::axi4_write_address_comparison(
   input int            master_id,
   input int            slave_id
 );
+  logic [$clog2(NO_OF_MASTERS)+ID_WIDTH-1:0] exp_id;
 
   // ------------------------------------------------------------------
   // R1 — AWID
   // ------------------------------------------------------------------
-  if(exp_tx.awid === act_tx.awid) begin
+  // The slave side ID is {master, local id}, same as for ARID in R14
+  exp_id = {master_id[$clog2(NO_OF_MASTERS)-1:0], exp_tx.awid[ID_WIDTH-1:0]};
+  if(exp_id === act_tx.awid) begin
     byte_data_cmp_verified_awid_count++;
     `uvm_info("AW_CMP_AWID_OK",
       $sformatf("M[%0d]->S[%0d] AWID match: 0x%0h",
@@ -2964,7 +3157,7 @@ task axi4_scoreboard::axi4_write_address_comparison(
     byte_data_cmp_failed_awid_count++;
     `uvm_error("AW_CMP_AWID_FAIL",
       $sformatf("M[%0d]->S[%0d] AWID mismatch — Expected=0x%0h Got=0x%0h",
-                master_id, slave_id, exp_tx.awid, act_tx.awid))
+                master_id, slave_id, exp_id, act_tx.awid))
   end
 
   // ------------------------------------------------------------------
@@ -2974,12 +3167,9 @@ task axi4_scoreboard::axi4_write_address_comparison(
   // For non-cacheable / device traffic the exact address is forwarded.
   // ------------------------------------------------------------------
   begin
-    axi_cache_policy_s policy;
     bit [ADDRESS_WIDTH-1:0] expected_addr;
 
-    policy = axi_decode_cache_policy(exp_tx.awcache, 0 );
-
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.awcache, 0))
       // Writeback: DUT issues cache-line-aligned address
       expected_addr = get_line_base_addr(exp_tx.awaddr);
     else
@@ -3007,12 +3197,9 @@ task axi4_scoreboard::axi4_write_address_comparison(
   // For non-cacheable bypass, master AWLEN is forwarded verbatim.
   // ------------------------------------------------------------------
   begin
-    axi_cache_policy_s policy;
     int expected_len;
 
-    policy = axi_decode_cache_policy(exp_tx.awcache, 0);
-
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.awcache, 0))
       expected_len = WORDS_PER_LINE - 1;   // full cache-line writeback
     else
       expected_len = exp_tx.awlen;          // bypass: exact forwarding
@@ -3037,14 +3224,12 @@ task axi4_scoreboard::axi4_write_address_comparison(
   // Writeback beats must use the full bus width.
   // ------------------------------------------------------------------
   begin
-    axi_cache_policy_s policy;
     int expected_size;
     int full_bus_size;
 
     full_bus_size = $clog2(DATA_WIDTH / 8);  // e.g. 3 for 64-bit bus
-    policy        = axi_decode_cache_policy(exp_tx.awcache, 0);
 
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.awcache, 0))
       expected_size = full_bus_size;
     else
       expected_size = exp_tx.awsize;
@@ -3069,12 +3254,9 @@ task axi4_scoreboard::axi4_write_address_comparison(
   // Cache writeback must always use INCR (2'b01).
   // ------------------------------------------------------------------
   begin
-    axi_cache_policy_s policy;
     logic [1:0] expected_burst;
 
-    policy = axi_decode_cache_policy(exp_tx.awcache, 0);
-
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.awcache, 0))
       expected_burst = 2'b01;   // INCR — mandatory for cache-line ops
     else
       expected_burst = exp_tx.awburst;
@@ -3136,12 +3318,9 @@ task axi4_scoreboard::axi4_write_address_comparison(
   // lines are illegal per AXI4 spec §A7.
   // ------------------------------------------------------------------
   begin
-    axi_cache_policy_s policy;
     logic expected_lock;
 
-    policy = axi_decode_cache_policy(exp_tx.awcache, 0);
-
-    if(policy.cacheable && !policy.device) begin
+    if(axi_line_access(exp_tx.awcache, 0)) begin
       expected_lock = 1'b0;  // Must be NORMAL for cache-line ops
       if(exp_tx.awlock !== 1'b0) begin
 `uvm_warning("AW_LOCK_CACHEABLE", $sformatf("M[%0d]->S[%0d] Master issued EXCLUSIVE LOCK on cacheable write AWADDR=0x%0h - AXI4 spec violation A7", master_id, slave_id, exp_tx.awaddr))
@@ -3175,13 +3354,10 @@ task axi4_scoreboard::axi4_write_data_comparison(
   input int            slave_id
 );
 
-  axi_cache_policy_s policy;
-  policy = axi_decode_cache_policy(exp_tx.awcache, 0);
-
   // ------------------------------------------------------------------
   // NON-CACHEABLE / DEVICE BYPASS — exact forwarding
   // ------------------------------------------------------------------
-  if(policy.device || !policy.cacheable) begin
+  if(!axi_line_access(exp_tx.awcache, 0)) begin
 
     foreach(exp_tx.wdata[beat]) begin
 
@@ -3281,11 +3457,14 @@ task axi4_scoreboard::axi4_write_response_comparison(
   input int            master_id,
   input int            slave_id
 );
+  logic [$clog2(NO_OF_MASTERS)+ID_WIDTH-1:0] exp_id;
 
   // ------------------------------------------------------------------
   // R12 — BID must echo AWID
   // ------------------------------------------------------------------
-  if(act_tx.bid === exp_tx.awid) begin
+  // The slave side ID is {master, local id}, same as for ARID in R14
+  exp_id = {master_id[$clog2(NO_OF_MASTERS)-1:0], exp_tx.awid[ID_WIDTH-1:0]};
+  if(act_tx.bid === exp_id) begin
     byte_data_cmp_verified_bid_count++;
     `uvm_info("B_CMP_BID_OK",
       $sformatf("M[%0d]->S[%0d] BID match: 0x%0h",
@@ -3296,7 +3475,7 @@ task axi4_scoreboard::axi4_write_response_comparison(
     byte_data_cmp_failed_bid_count++;
     `uvm_error("B_CMP_BID_FAIL",
       $sformatf("M[%0d]->S[%0d] BID mismatch — AWID=0x%0h Got BID=0x%0h",
-                master_id, slave_id, exp_tx.awid, act_tx.bid))
+                master_id, slave_id, exp_id, act_tx.bid))
   end
 
   // ------------------------------------------------------------------
@@ -3354,9 +3533,6 @@ task axi4_scoreboard::axi4_read_address_comparison(
   input int            slave_id
 );
 
-  axi_cache_policy_s policy;
-  policy = axi_decode_cache_policy(exp_tx.arcache, 1 );
-
   // ------------------------------------------------------------------
   // R14 — ARID
   // ------------------------------------------------------------------
@@ -3396,7 +3572,7 @@ end
   begin
     bit [ADDRESS_WIDTH-1:0] expected_addr;
 
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.arcache, 1))
       expected_addr = get_line_base_addr(exp_tx.araddr);  // refill
     else
       expected_addr = exp_tx.araddr;                       // bypass
@@ -3422,7 +3598,7 @@ end
   begin
     int expected_len;
 
-    if(policy.cacheable && !policy.device)
+    if(axi_line_access(exp_tx.arcache, 1))
       expected_len = WORDS_PER_LINE - 1;
     else
       expected_len = exp_tx.arlen;
@@ -3450,7 +3626,7 @@ end
     int full_bus_size;
 
     full_bus_size = $clog2(DATA_WIDTH / 8);
-    expected_size = (policy.cacheable && !policy.device) ? full_bus_size
+    expected_size = (axi_line_access(exp_tx.arcache, 1)) ? full_bus_size
                                                          : exp_tx.arsize;
 
     if(act_tx.arsize === expected_size) begin
@@ -3474,7 +3650,7 @@ end
   begin
     logic [1:0] expected_burst;
 
-    expected_burst = (policy.cacheable && !policy.device) ? 2'b01
+    expected_burst = (axi_line_access(exp_tx.arcache, 1)) ? 2'b01
                                                           : exp_tx.arburst;
 
     if(act_tx.arburst === expected_burst) begin
@@ -3502,7 +3678,7 @@ end
   // ------------------------------------------------------------------
   begin
     logic [3:0] expected_arcache;
-    expected_arcache = (policy.cacheable && !policy.device) ? 4'h0 : exp_tx.arcache;
+    expected_arcache = (axi_line_access(exp_tx.arcache, 1)) ? 4'h0 : exp_tx.arcache;
 
     if(expected_arcache === act_tx.arcache) begin
       byte_data_cmp_verified_arcache_count++;
@@ -3521,19 +3697,16 @@ end
 
  // ------------------------------------------------------------------
   // R20 — ARPROT
-  // DUT's axi_cache_controller has no s_arprot output port at all —
-  // it cannot forward ARPROT on any downstream AR (confirmed in RTL:
-  // no s_arprot signal exists in the module port list). Only compare
-  // directly for non-cacheable/device (bypass) traffic; skip the check
-  // for cacheable refills since the DUT has no mechanism to carry it.
+  // A forwarded read carries the ARPROT of the master. A refill is a read of the cache
+  // itself, with ARPROT 0, so it is not compared with the request.
   // ------------------------------------------------------------------
   begin
     logic expect_arprot_check;
-    expect_arprot_check = !(policy.cacheable && !policy.device);
+    expect_arprot_check = !(axi_line_access(exp_tx.arcache, 1));
 
     if(!expect_arprot_check) begin
       `uvm_info("AR_CMP_ARPROT_SKIP",
-        $sformatf("M[%0d]->S[%0d] ARPROT check skipped — cacheable refill, DUT has no s_arprot port",
+        $sformatf("M[%0d]->S[%0d] ARPROT check skipped — cache line refill",
                   master_id, slave_id),
         UVM_HIGH)
     end
@@ -3558,7 +3731,7 @@ end
   begin
     logic expected_lock;
 
-    if(policy.cacheable && !policy.device) begin
+    if(axi_line_access(exp_tx.arcache, 1)) begin
       expected_lock = 1'b0;
       if(exp_tx.arlock !== 1'b0) begin
 `uvm_warning("AR_LOCK_CACHEABLE", $sformatf("M[%0d]->S[%0d] Master issued EXCLUSIVE LOCK on cacheable read ARADDR=0x%0h - AXI4 spec violation A7", master_id, slave_id, exp_tx.araddr))
@@ -3585,19 +3758,16 @@ end
 
   // ------------------------------------------------------------------
   // R22 — ARQOS
-  // DUT's axi_cache_controller has no s_arqos output port at all —
-  // it cannot forward ARQOS on any downstream AR (confirmed in RTL:
-  // no s_arqos signal exists in the module port list). Only compare
-  // directly for non-cacheable/device (bypass) traffic; skip the check
-  // for cacheable refills since the DUT has no mechanism to carry it.
+  // A forwarded read carries the ARQOS of the master. A refill is a read of the cache
+  // itself, with ARQOS 0, so it is not compared with the request.
   // ------------------------------------------------------------------
   begin
     logic expect_arqos_check;
-    expect_arqos_check = !(policy.cacheable && !policy.device);
+    expect_arqos_check = !(axi_line_access(exp_tx.arcache, 1));
 
     if(!expect_arqos_check) begin
       `uvm_info("AR_CMP_ARQOS_SKIP",
-        $sformatf("M[%0d]->S[%0d] ARQOS check skipped — cacheable refill, DUT has no s_arqos port",
+        $sformatf("M[%0d]->S[%0d] ARQOS check skipped — cache line refill",
                   master_id, slave_id),
         UVM_HIGH)
     end

@@ -6,7 +6,9 @@ module axi4_decoder #(
     parameter  int NO_OF_SLAVES   = 2,
     parameter  int SLAVE_MEM_SIZE = 12,
     localparam int MASTER_BITS    = $clog2(NO_OF_MASTERS),
-    localparam int EXT_ID_WIDTH   = ID_WIDTH + MASTER_BITS
+    localparam int EXT_ID_WIDTH   = ID_WIDTH + MASTER_BITS,
+    // Attributes that are only passed on : {lock[1:0], prot[2:0], qos[3:0], region[3:0]}
+    localparam int ATTR_WIDTH     = 13
 )(
     input  logic aclk,
     input  logic aresetn,
@@ -19,6 +21,7 @@ module axi4_decoder #(
     input  logic [1:0]                    m_awburst [NO_OF_MASTERS],
     input  logic [3:0]                    m_awcache [NO_OF_MASTERS],
     input  logic [3:0]                    m_awqos   [NO_OF_MASTERS],
+    input  logic [ATTR_WIDTH-1:0]         m_awattr  [NO_OF_MASTERS],
  
     input  logic [NO_OF_MASTERS-1:0]      m_wvalid,
     input  logic [DATA_WIDTH-1:0]         m_wdata   [NO_OF_MASTERS],
@@ -35,6 +38,7 @@ module axi4_decoder #(
     input  logic [1:0]                    m_arburst [NO_OF_MASTERS],
     input  logic [3:0]                    m_arcache [NO_OF_MASTERS],
     input  logic [3:0]                    m_arqos   [NO_OF_MASTERS],
+    input  logic [ATTR_WIDTH-1:0]         m_arattr  [NO_OF_MASTERS],
  
     input  logic [NO_OF_MASTERS-1:0]      m_rready,
  
@@ -59,6 +63,7 @@ module axi4_decoder #(
     output logic [2:0]                    cache_awsize  [NO_OF_SLAVES],
     output logic [1:0]                    cache_awburst [NO_OF_SLAVES],
     output logic [3:0]                    cache_awcache [NO_OF_SLAVES],
+    output logic [ATTR_WIDTH-1:0]         cache_awattr  [NO_OF_SLAVES],
  
     output logic [NO_OF_SLAVES-1:0]       cache_wvalid,
     output logic [DATA_WIDTH-1:0]         cache_wdata   [NO_OF_SLAVES],
@@ -72,6 +77,7 @@ module axi4_decoder #(
     output logic [2:0]                    cache_arsize  [NO_OF_SLAVES],
     output logic [1:0]                    cache_arburst [NO_OF_SLAVES],
     output logic [3:0]                    cache_arcache [NO_OF_SLAVES],
+    output logic [ATTR_WIDTH-1:0]         cache_arattr  [NO_OF_SLAVES],
  
     output logic [NO_OF_SLAVES-1:0]       cache_rready,
     output logic [NO_OF_SLAVES-1:0]       cache_bready,
@@ -147,6 +153,7 @@ module axi4_decoder #(
                 cache_awsize[s]  = '0;
                 cache_awburst[s] = '0;
                 cache_awcache[s] = '0;
+                cache_awattr[s]  = '0;
  
                 cache_wvalid[s]  = '0;
                 cache_wdata[s]   = '0;
@@ -160,6 +167,7 @@ module axi4_decoder #(
                 cache_arsize[s]  = '0;
                 cache_arburst[s] = '0;
                 cache_arcache[s] = '0;
+                cache_arattr[s]  = '0;
  
                 if (wr_active_master[s] != -1) begin
                     int m;
@@ -172,6 +180,7 @@ module axi4_decoder #(
                         cache_awsize[s]  = m_awsize[m];
                         cache_awburst[s] = m_awburst[m];
                         cache_awcache[s] = m_awcache[m];
+                        cache_awattr[s]  = m_awattr[m];
                     end
                 end
  
@@ -193,6 +202,7 @@ module axi4_decoder #(
                     cache_arsize[s]  = m_arsize[m];
                     cache_arburst[s] = m_arburst[m];
                     cache_arcache[s] = m_arcache[m];
+                    cache_arattr[s]  = m_arattr[m];
                 end
                 $display("[DECODER_AR_TRACE] time=%0t slave=%0d cache_arvalid=%0b cache_arid=0x%0h cache_arready=%0b rd_active_master=%0d",
           $time, s, cache_arvalid[s], cache_arid[s], cache_arready[s], rd_active_master[s]);
