@@ -152,10 +152,9 @@ class axi4_master_tx extends uvm_sequence_item;
   rid_e rid;
   
   //Variable : rdata
-  //Used to randomise read data
-  //varaible[$] gives a unbounded queue
-  //variable[$:value] gives a bounded queue to a value of given value 
-  bit [DATA_WIDTH-1:0] rdata [$:2**LENGTH];
+  //Used to store the read data, one entry per beat
+  //Dynamic array, so it has to be sized with new[] before an entry is written
+  bit [DATA_WIDTH-1:0] rdata [];
 
   //Variable : rresp
   //Used to capture the read response of the trasnaction
@@ -248,8 +247,8 @@ class axi4_master_tx extends uvm_sequence_item;
   constraint awlength_c2 {(awburst == WRITE_FIXED || awburst == WRITE_WRAP) -> awlen dist {0:=2,1:=2,3:=2,7:=2,15:=2};}
   constraint awlen_c3{(awburst == WRITE_INCR) -> awlen dist {0:=2,1:=2,3:=2,7:=2,15:=2,31:=2,63:=2,127:=2,255:=2};}
 
-     constraint arlength_c1 {(arburst == WRITE_FIXED || arburst == WRITE_WRAP) -> arlen dist {0:=2,1:=2,3:=2,7:=2,15:=2};}
-  constraint arlen_c3{(arburst == WRITE_INCR) -> arlen dist {0:=2,1:=2,3:=2,7:=2,15:=2,31:=2,63:=2,127:=2,255:=2};}
+     constraint arlength_c1 {(arburst == READ_FIXED || arburst == READ_WRAP) -> arlen dist {0:=2,1:=2,3:=2,7:=2,15:=2};}
+  constraint arlen_c3{(arburst == READ_INCR) -> arlen dist {0:=2,1:=2,3:=2,7:=2,15:=2,31:=2,63:=2,127:=2,255:=2};}
 
 
   //Constraint : awlock_c4

@@ -270,6 +270,9 @@ endfunction : to_write_class
 function void axi4_master_seq_item_converter::to_read_class( input axi4_read_transfer_char_s
   input_conv_h, inout axi4_master_tx output_conv_h, input bit has_data = 0);
 
+  //rdata of the transaction is a dynamic array, the beats are collected here first
+  bit [DATA_WIDTH-1:0] rdata_beats [$];
+
 
   $cast(output_conv_h.arid,input_conv_h.arid);
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting arid =  %b",output_conv_h.arid),UVM_FULL);
@@ -307,12 +310,14 @@ function void axi4_master_seq_item_converter::to_read_class( input axi4_read_tra
   $cast(output_conv_h.rid,input_conv_h.rid);
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting rid =  %b",output_conv_h.rid),UVM_FULL);
 
+  rdata_beats = output_conv_h.rdata;
   foreach(input_conv_h.rdata[i]) begin
     if(input_conv_h.rdata[i] != 'h0 || (has_data && i <= input_conv_h.arlen))begin
-      output_conv_h.rdata.push_front(input_conv_h.rdata[i]);
-      `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting rdata =  %0h",output_conv_h.rdata[i]),UVM_FULL);
+      rdata_beats.push_front(input_conv_h.rdata[i]);
+      `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting rdata =  %0h",input_conv_h.rdata[i]),UVM_FULL);
     end
   end
+  output_conv_h.rdata = rdata_beats;
 
   output_conv_h.rlast = input_conv_h.rlast;
 
@@ -438,6 +443,7 @@ function void axi4_master_seq_item_converter::to_read_addr_data_class(input axi4
   output_conv_h.arqos = raddr_packet.arqos;
   $cast(output_conv_h.rid,input_conv_h.rid);
 
+  output_conv_h.rdata = new[raddr_packet.arlen+1];
   for(int i=0;i<raddr_packet.arlen+1;i++)begin
         output_conv_h.rdata[i] = input_conv_h.rdata[i];
     `uvm_info("axi4_master_seq_item_conv_class",$sformatf("combined read data packet after reading rdata= %0p",output_conv_h.rdata[i]),UVM_FULL);
