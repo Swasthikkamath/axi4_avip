@@ -25,6 +25,8 @@ class axi4_scoreboard extends uvm_scoreboard;
   
   localparam int WORDS_PER_LINE = L3_CACHE_LINE_SIZE_BYTES / (DATA_WIDTH/8);
   localparam int AXI_DATA_BYTES = DATA_WIDTH / 8;
+  // Most beats a burst inside one line can have, one byte per beat
+  localparam int MAX_LINE_BEATS = L3_CACHE_LINE_SIZE_BYTES;
 
   //=============================================================================
   // L3 CACHE LINE STRUCTURE (SHARED)
@@ -118,8 +120,8 @@ typedef struct {
    bit[1:0] resp_code;
 
    // ---------------- Write Data Buffer 
-  logic [DATA_WIDTH-1:0] wdata_buf[WORDS_PER_LINE];
-  logic [STROBE_WIDTH-1:0] wstrb_buf[WORDS_PER_LINE];
+  logic [DATA_WIDTH-1:0] wdata_buf[MAX_LINE_BEATS];   // one entry per beat
+  logic [STROBE_WIDTH-1:0] wstrb_buf[MAX_LINE_BEATS];
   int wbeat_count;
   bit wlast_seen;
   bit rlast_seen;
@@ -163,7 +165,8 @@ typedef struct {
     int set;
     int way;
     int beat;
-    bit [ADDRESS_WIDTH-1:0] start_addr;   // address of the first word written
+    int bytes_per_beat;
+    bit [ADDRESS_WIDTH-1:0] start_addr;   // address of the first beat, aligned to its size
   } scb_wr_hit_t;
 
   scb_wr_hit_t scb_wr_hit[NO_OF_SLAVES];
@@ -456,6 +459,8 @@ typedef struct {
   
   // Reference model and utility functions
   extern virtual function int get_slave_index(logic[ADDRESS_WIDTH-1:0] addr);
+  extern function int scb_step_bytes(int size, int burst);
+  extern function int scb_mshr_beat_word(int i, int beat);
   extern function void apply_write_merge(
     input int                      line_word,
     input logic [DATA_WIDTH-1:0]   wdata,
@@ -1215,20 +1220,39 @@ function void axi4_scoreboard::scb_update_mshr_write_data(
 
       b = scb_mshr[i].wbeat_count; 
 
-      if(b < WORDS_PER_LINE) begin
+      if(b < MAX_LINE_BEATS) begin
         scb_mshr[i].wdata_buf[b] = data;
         scb_mshr[i].wstrb_buf[b] = strb;
         scb_mshr[i].wbeat_count++;
       end else begin
         `uvm_warning("SB_MSHR_WDATA_OVERFLOW",
-                     $sformatf("SCB_MSHR[%0d] wbeat_count=%0d >= WORDS_PER_LINE=%0d",
-                    i, b, WORDS_PER_LINE))
+                     $sformatf("SCB_MSHR[%0d] wbeat_count=%0d >= MAX_LINE_BEATS=%0d",
+                    i, b, MAX_LINE_BEATS))
       end
 
     end
   end
 
 endfunction : scb_update_mshr_write_data
+
+//=============================================================================
+// Function: scb_step_bytes
+// Bytes a write burst moves on per beat. An INCR burst moves on by its size, so the
+// beats of a narrow burst share a word. FIXED and WRAP are not supported by the line,
+// the fabric moves on one word per beat for them
+//=============================================================================
+function int axi4_scoreboard::scb_step_bytes(int size, int burst);
+  return (burst == 1) ? (1 << size) : AXI_DATA_BYTES;
+endfunction : scb_step_bytes
+
+//=============================================================================
+// Function: scb_mshr_beat_word
+// Word, counted from the start of the line, that a beat of the buffered write is for
+//=============================================================================
+function int axi4_scoreboard::scb_mshr_beat_word(int i, int beat);
+  int step_bytes = scb_step_bytes(int'(scb_mshr_tx[i].awsize), int'(scb_mshr_tx[i].awburst));
+  return ((scb_mshr[i].start_byte / step_bytes + beat) * step_bytes) / AXI_DATA_BYTES;
+endfunction : scb_mshr_beat_word
 
 //=============================================================================
 // Function: apply_write_merge
@@ -1263,7 +1287,7 @@ endfunction : apply_write_merge
 function void axi4_scoreboard::scb_release_mshr(
     input int i,
     input bit resp_accepted);
-    int set,way,base,s;
+    int set,way,s;
    if(i < 0 || i >= MAX_MSHR)
       return;
 
@@ -1278,7 +1302,6 @@ function void axi4_scoreboard::scb_release_mshr(
 
     set  = scb_mshr[i].index;  
     way  = scb_mshr[i].way;
-    base = scb_mshr[i].start_word;
 
     // Apply buffered writes after refill
   // A forwarded write changes a copy only after an OKAY of the slave
@@ -1290,7 +1313,7 @@ function void axi4_scoreboard::scb_release_mshr(
    // Apply buffered writes after refill
    for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
       int line_word;
-       line_word = base + b;
+       line_word = scb_mshr_beat_word(i, b);
       if(line_word >= WORDS_PER_LINE)
          break;
         apply_write_merge(line_word, scb_mshr[i].wdata_buf[b],scb_mshr[i].wstrb_buf[b], set, way);
@@ -1377,7 +1400,7 @@ endfunction : scb_is_fwd_write
 function void axi4_scoreboard::scb_fwd_write_to_memory(input int i);
   longint beat_addr;
   for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
-    beat_addr = longint'(scb_mshr[i].line_addr) + (scb_mshr[i].start_word + b) * AXI_DATA_BYTES;
+    beat_addr = longint'(scb_mshr[i].line_addr) + scb_mshr_beat_word(i, b) * AXI_DATA_BYTES;
     for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
       if(scb_mshr[i].wstrb_buf[b][lane])
         referenceData[scb_mshr[i].slave][beat_addr + lane] = scb_mshr[i].wdata_buf[b][8*lane +: 8];
@@ -1554,7 +1577,9 @@ function void axi4_scoreboard::l3_handle_write_request(
     scb_wr_hit[slave_idx].set        = index;
     scb_wr_hit[slave_idx].way        = hit_way;
     scb_wr_hit[slave_idx].beat       = 0;
-    scb_wr_hit[slave_idx].start_addr = (m_tx.awaddr / (DATA_WIDTH/8)) * (DATA_WIDTH/8);
+    scb_wr_hit[slave_idx].bytes_per_beat = scb_step_bytes(int'(m_tx.awsize), int'(m_tx.awburst));
+    scb_wr_hit[slave_idx].start_addr = (m_tx.awaddr / scb_wr_hit[slave_idx].bytes_per_beat) *
+                                       scb_wr_hit[slave_idx].bytes_per_beat;
 
     l3_write_hits_per_master[master_id]++;
     l3_total_write_hits++;
@@ -1636,7 +1661,7 @@ function void axi4_scoreboard::l3_handle_write_data(
       int b = scb_mshr[i].wbeat_count;
 
       foreach(m_tx.wdata[beat]) begin
-        if(b < WORDS_PER_LINE) begin
+        if(b < MAX_LINE_BEATS) begin
           scb_mshr[i].wdata_buf[b] = m_tx.wdata[beat];
           scb_mshr[i].wstrb_buf[b] = m_tx.wstrb[beat];
           $display("[SCB_WBUF_COLLECT] time=%0t mshr=%0d master=%0d widx=%0d wdata=0x%0h wstrb=0x%0h wbeat_count=%0d wlast=%0b",$time, i, master_id,scb_mshr[i].wbeat_count - 1,m_tx.wdata[0], m_tx.wstrb[0],scb_mshr[i].wbeat_count,m_tx.wlast);
@@ -1669,7 +1694,9 @@ function void axi4_scoreboard::l3_handle_write_data(
     longint temp_addr = m_tx.awaddr;
 
     $display("[SCB_WR_HIT_MERGE_START] time=%0t master=%0d set=%0d way=%0d addr=0x%0h", $time, master_id, set, way, m_tx.awaddr);
-    line_offset = int'((scb_wr_hit[slave_idx].start_addr + beat * (DATA_WIDTH/8)) % L3_CACHE_LINE_SIZE_BYTES);
+    // Start of the word of this beat, the strobes select the bytes in it
+    line_offset = int'((scb_wr_hit[slave_idx].start_addr + beat * scb_wr_hit[slave_idx].bytes_per_beat) % L3_CACHE_LINE_SIZE_BYTES);
+    line_offset = (line_offset / AXI_DATA_BYTES) * AXI_DATA_BYTES;
     
     for(int b = 0; b < (DATA_WIDTH/8); b++) begin
       if(m_tx.wstrb[0][b]) begin

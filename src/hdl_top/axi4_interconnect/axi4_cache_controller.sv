@@ -240,12 +240,12 @@ module axi_cache_controller #(
     logic [TAG_BITS-1:0]                tag;
     logic [$clog2(ASSOCIATIVITY)-1:0]   way;
     logic [SLAVE_IDX_BITS-1:0]    slave;
-    logic [$clog2(WORDS_PER_LINE)-1:0]  beat;
+    logic [7:0]                         beat;
     logic [EXT_ID_WIDTH-1:0]            axi_id;
     logic needs_writeback;
     logic [DATA_WIDTH-1:0]              wdata_buf   [WORDS_PER_LINE];
     logic [(DATA_WIDTH/8)-1:0]          wstrb_buf   [WORDS_PER_LINE];
-    logic [$clog2(WORDS_PER_LINE)-1:0]  wbeat_count;
+    logic [7:0]                         wbeat_count;
     logic [1:0]  resp_code;
     logic ar_sent;
     logic wb_done;
@@ -315,6 +315,42 @@ module axi_cache_controller #(
     return byte_offset[OFFSET_BITS-1 : $clog2(DATA_WIDTH/8)];
   endfunction
 
+  // Size a burst steps with inside the line. An INCR burst steps with its AxSIZE, so
+  // several beats of a narrow burst use the same word. FIXED and WRAP are not
+  // supported by the line, they step one word per beat
+  function automatic logic [2:0] get_step_size(
+    input logic [2:0] size,
+    input logic [1:0] burst
+  );
+    return (burst == 2'b01) ? size : 3'($clog2(DATA_WIDTH/8));
+  endfunction
+
+  // Address of a beat, the first beat can be unaligned
+  function automatic logic [ADDRESS_WIDTH-1:0] get_beat_addr(
+    input logic [ADDRESS_WIDTH-1:0] addr,
+    input logic [2:0]               step_size,
+    input logic [7:0]               beat
+  );
+    if (beat == 0) return addr;
+    return ((addr >> step_size) + beat) << step_size;
+  endfunction
+
+  // Byte lanes that belong to a beat. All lanes when the beat is as wide as the bus
+  function automatic logic [(DATA_WIDTH/8)-1:0] get_beat_lanes(
+    input logic [ADDRESS_WIDTH-1:0] addr,
+    input logic [2:0]               step_size,
+    input logic [7:0]               beat
+  );
+    logic [ADDRESS_WIDTH-1:0]       beat_addr;
+    logic [(DATA_WIDTH/8)-1:0]      lanes;
+    int                             first_lane;
+    beat_addr  = get_beat_addr(addr, step_size, beat);
+    first_lane = (int'(beat_addr[OFFSET_BITS-1:0]) % (DATA_WIDTH/8)) >> step_size << step_size;
+    for (int b = 0; b < DATA_WIDTH/8; b++)
+      lanes[b] = (b >= first_lane) && (b < first_lane + (1 << step_size));
+    return lanes;
+  endfunction
+
   // =========================================================================
   // ADDRESS BREAKDOWN SIGNALS
   // =========================================================================
@@ -325,6 +361,7 @@ module axi_cache_controller #(
   logic [7:0] rd_beat_count [NO_OF_SLAVES];   //for read data beat count tracking
     logic [ADDRESS_WIDTH-1:0]          rd_hit_addr_latched [NO_OF_SLAVES];
   logic [7:0]                        rd_hit_arlen_latched[NO_OF_SLAVES];
+  logic [2:0]                        rd_hit_step_latched [NO_OF_SLAVES];
   logic [EXT_ID_WIDTH-1:0]           rd_hit_id_latched   [NO_OF_SLAVES];
   logic [$clog2(ASSOCIATIVITY)-1:0]  rd_hit_way_latched  [NO_OF_SLAVES];
 
@@ -386,7 +423,7 @@ module axi_cache_controller #(
 
   logic [EXT_ID_WIDTH-1:0]  wr_hit_id     [NO_OF_SLAVES];
   
-  logic [$clog2(WORDS_PER_LINE)-1:0] wr_hit_beat [NO_OF_SLAVES]; 
+  logic [7:0]               wr_hit_beat   [NO_OF_SLAVES];   // beat of the burst, from 0
 
   // =========================================================================
   // WRITE DATA OWNERSHIP
@@ -395,6 +432,7 @@ module axi_cache_controller #(
   logic [NO_OF_SLAVES-1:0] r_locked;
   logic [EXT_ID_WIDTH-1:0] w_locked_id [NO_OF_SLAVES];  // one id per slave port
   logic [ADDRESS_WIDTH-1:0] wr_latched_addr [NO_OF_SLAVES];
+  logic [2:0]               wr_latched_step [NO_OF_SLAVES];
   logic w_locked_was_hit [NO_OF_SLAVES];
   // Write hit in progress : attributes captured at the AW handshake, because the
   // decoder drives cache_awaddr back to 0 in the next cycle
@@ -425,11 +463,11 @@ module axi_cache_controller #(
   logic                              wb_fwd;      // forwarded write, not a write back
   logic [$clog2(NUM_MSHR)-1:0]       wb_mshr_id;
   logic [SLAVE_IDX_BITS-1:0]   wb_slave;
-  logic [$clog2(WORDS_PER_LINE)-1:0] wb_beat;
+  logic [7:0]                        wb_beat;
   logic                              wb_last;
 
   always_comb begin
-    wb_last = wb_fwd ? (8'(wb_beat) == mshr[wb_mshr_id].arlen)
+    wb_last = wb_fwd ? (wb_beat == mshr[wb_mshr_id].arlen)
                      : (int'(wb_beat) == WORDS_PER_LINE-1);
   end
 
@@ -648,6 +686,7 @@ end
       w_locked[m]    <= 1'b0;
       w_locked_id[m] <= '0;
       wr_latched_addr[m]   <= '0;
+      wr_latched_step[m]   <= '0;
       wr_latched_way[m]    <= '0;
       w_locked_was_hit[m]  <= 1'b0;
       wr_hit_resp_pend[m]  <= 1'b0;
@@ -659,6 +698,7 @@ end
         w_locked[m]    <= 1'b1;
         w_locked_id[m] <= cache_awid[m];
         wr_latched_addr[m]  <= cache_awaddr[m];
+        wr_latched_step[m]  <= get_step_size(cache_awsize[m], cache_awburst[m]);
         wr_latched_way[m]   <= wr_hit_way[m];
         w_locked_was_hit[m] <= wr_cache_hit[m];  // ← was it a hit or miss?
         $display("(Non blocking) w_locked=1 id=%0h",cache_awid[m]);
@@ -721,6 +761,7 @@ end
       for (int s = 0; s < NO_OF_SLAVES; s++) begin
         rd_hit_addr_latched[s]  <= '0;
         rd_hit_arlen_latched[s] <= '0;
+        rd_hit_step_latched[s]  <= '0;
         rd_hit_id_latched[s]    <= '0;
         rd_hit_way_latched[s]   <= '0;
         rd_hit_active[s]        <= 1'b0;
@@ -730,6 +771,7 @@ end
         if (rd_cache_hit[s] && cache_arvalid[s] && cache_arready[s]) begin
           rd_hit_addr_latched[s]  <= cache_araddr[s];
           rd_hit_arlen_latched[s] <= cache_arlen[s];
+          rd_hit_step_latched[s]  <= get_step_size(cache_arsize[s], cache_arburst[s]);
           rd_hit_id_latched[s]    <= cache_arid[s];
           rd_hit_way_latched[s]   <= rd_hit_way[s];
           rd_hit_active[s]        <= 1'b1;
@@ -754,7 +796,7 @@ end
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
         if (cache_awvalid[m] && cache_awready[m]) begin
           wr_hit_id[m] <= cache_awid[m];
-          wr_hit_beat[m] <= get_word_index(cache_awaddr[m]); // start at base word
+          wr_hit_beat[m] <= '0;
         end
         else if (wr_data_valid_g[m] && cache_wready[m] && w_locked[m])
           wr_hit_beat[m] <= wr_hit_beat[m] + 1'b1;
@@ -1011,8 +1053,14 @@ end
             // Forwarded read : the data stays in the MSHR, not in the cache
             if (!mshr[i].alloc) begin
               automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
-              word = get_word_index(mshr[i].addr) + mshr[i].beat;
-              mshr[i].wdata_buf[word] <= s_rdata[s];
+              automatic logic [2:0]                        step_size;
+              automatic logic [(DATA_WIDTH/8)-1:0]         lanes;
+              step_size  = get_step_size(mshr[i].axsize, mshr[i].axburst);
+              word  = get_word_index(get_beat_addr(mshr[i].addr, step_size, mshr[i].beat));
+              lanes = get_beat_lanes(mshr[i].addr, step_size, mshr[i].beat);
+              // Only the lanes of this beat, the other lanes hold no valid data
+              for (int b = 0; b < DATA_WIDTH/8; b++)
+                if (lanes[b]) mshr[i].wdata_buf[word][8*b +: 8] <= s_rdata[s][8*b +: 8];
             end
             if (s_rresp[s] != 2'b00)
               mshr[i].resp_code <= s_rresp[s];
@@ -1032,16 +1080,18 @@ for (int i = 0; i < NUM_MSHR; i++) begin
     // Each MSHR listens to its own master port directly
     // No w_owner/w_locked check needed for miss path
     if (wr_data_valid_g[m] && cache_wready[m] && mshr[i].axi_id == w_locked_id[m]) begin
-      automatic logic [$clog2(WORDS_PER_LINE)-1:0] base;
       automatic logic [$clog2(WORDS_PER_LINE)-1:0] widx;
-      base = get_word_index(mshr[i].addr);
-      widx = base + mshr[i].wbeat_count;
-      if (widx < WORDS_PER_LINE) begin
-        mshr[i].wdata_buf[widx] <= wr_data_g[m];
-        mshr[i].wstrb_buf[widx] <= wr_strb_g[m];
-        $display("[WBUF_COLLECT] time=%0t mshr=%0d widx=%0d wdata=0x%0h wstrb=0x%0h beat_count=%0d",
-                 $time, i, widx, wr_data_g[m], wr_strb_g[m], mshr[i].wbeat_count);
-      end
+      widx = get_word_index(get_beat_addr(mshr[i].addr,
+                                          get_step_size(mshr[i].axsize, mshr[i].axburst),
+                                          mshr[i].wbeat_count));
+      // Byte by byte, the beats of a narrow burst share a word
+      for (int b = 0; b < DATA_WIDTH/8; b++)
+        if (wr_strb_g[m][b]) begin
+          mshr[i].wdata_buf[widx][8*b +: 8] <= wr_data_g[m][8*b +: 8];
+          mshr[i].wstrb_buf[widx][b]        <= 1'b1;
+        end
+      $display("[WBUF_COLLECT] time=%0t mshr=%0d widx=%0d wdata=0x%0h wstrb=0x%0h beat_count=%0d",
+               $time, i, widx, wr_data_g[m], wr_strb_g[m], mshr[i].wbeat_count);
       if (!wr_data_last_g[m])
         mshr[i].wbeat_count <= mshr[i].wbeat_count + 1;
       if (wr_data_last_g[m])
@@ -1180,13 +1230,15 @@ end
       // F-2: Write-hit byte update
      for (int m = 0; m < NO_OF_SLAVES; m++) begin
          if (wr_hit_active[m] && wr_data_valid_g[m] && cache_wready[m]) begin
+           automatic logic [$clog2(WORDS_PER_LINE)-1:0] hit_word;
            $display("[%0t] inside write hit byte update slave_port=%0d w_locked=%0b w_locked_id=%0h",$time, m, w_locked[m], w_locked_id[m]);
+           hit_word = get_word_index(get_beat_addr(wr_latched_addr[m], wr_latched_step[m], wr_hit_beat[m]));
           for (int b = 0; b < (DATA_WIDTH/8); b++) begin
             if (wr_strb_g[m][b]) begin
-              data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][wr_hit_beat[m]][8*b +: 8] <=  wr_data_g[m][8*b +: 8];
+              data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][hit_word][8*b +: 8] <=  wr_data_g[m][8*b +: 8];
             end
             if ((b % 4 == 3)) begin
-              $display("WRITE HIT WORD WRITE (bytes %0d-%0d): old=%0h new=%0h",b-3, b,data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][wr_hit_beat[m]][32*(b/4) +: 32],wr_data_g[m][32*(b/4) +: 32]);
+              $display("WRITE HIT WORD WRITE (bytes %0d-%0d): old=%0h new=%0h",b-3, b,data_array[get_index(wr_latched_addr[m])][wr_latched_way[m]][hit_word][32*(b/4) +: 32],wr_data_g[m][32*(b/4) +: 32]);
             end
         end
           dirty_array[get_index(wr_latched_addr[m])][wr_latched_way[m]] <= 1'b1;
@@ -1202,7 +1254,7 @@ end
                s_rid[s][ID_WIDTH-1:0] == mshr[i].axi_id[ID_WIDTH-1:0]) begin // s_rid[s] == mshr[i].axi_id
             // Write word-by-word using mshr beat (read from E-4 which increments it)
             // Use current beat value before E-4 increments it this cycle
-            data_array[mshr[i].index][mshr[i].way][mshr[i].beat] <= s_rdata[s];
+            data_array[mshr[i].index][mshr[i].way][mshr[i].beat[$clog2(WORDS_PER_LINE)-1:0]] <= s_rdata[s];
             $display("[REFILL_STORE] time=%0t mshr=%0d slave=%0d slave_id=%h mshr_id=%h set=%0d way=%0d beat=%0d rdata=0x%0h rlast=%0b",
                      $time, i, s,s_rid[s],mshr[i].axi_id,mshr[i].index, mshr[i].way, mshr[i].beat, s_rdata[s], s_rlast[s]);
             
@@ -1302,13 +1354,17 @@ end
         end
         WB_W: begin
           s_wvalid[sid] = 1'b1;
-          s_wdata[sid]  = data_array[idx][way][wb_beat];
+          s_wdata[sid]  = data_array[idx][way][wb_beat[$clog2(WORDS_PER_LINE)-1:0]];
           s_wlast[sid]  = wb_last;
           if (wb_fwd) begin
             automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
-            word = get_word_index(mshr[wb_mshr_id].addr) + wb_beat;
+            automatic logic [2:0]                        step_size;
+            step_size = get_step_size(mshr[wb_mshr_id].axsize, mshr[wb_mshr_id].axburst);
+            word = get_word_index(get_beat_addr(mshr[wb_mshr_id].addr, step_size, wb_beat));
             s_wdata[sid] = mshr[wb_mshr_id].wdata_buf[word];
-            s_wstrb[sid] = mshr[wb_mshr_id].wstrb_buf[word];
+            // The word can hold the bytes of several beats, send those of this beat
+            s_wstrb[sid] = mshr[wb_mshr_id].wstrb_buf[word] &
+                           get_beat_lanes(mshr[wb_mshr_id].addr, step_size, wb_beat);
           end
           $display("[%0t] WB_W  -> SLAVE=%0d WDATA=%h WSTRB=%h WLAST=%0b BEAT=%0d",$time,sid,s_wdata[sid],s_wstrb[sid],s_wlast[sid],wb_beat);
         end
@@ -1393,11 +1449,11 @@ end
     for (int i = 0; i < NUM_MSHR; i++) begin
     if (mshr[i].valid && mshr[i].done && !mshr[i].is_write) begin
     int m;
-    automatic logic [$clog2(WORDS_PER_LINE)-1:0] base_word;
     automatic logic [$clog2(WORDS_PER_LINE)-1:0] cur_word;
     m         = int'(mshr[i].master);
-    base_word = get_word_index(mshr[i].addr);
-    cur_word  = base_word + rd_beat_count[m];       // walk the cache line
+    cur_word  = get_word_index(get_beat_addr(mshr[i].addr,
+                                             get_step_size(mshr[i].axsize, mshr[i].axburst),
+                                             rd_beat_count[m]));   // walk the cache line
 
     rd_data_valid[m] = 1'b1;
     rd_data_last[m]  = (rd_beat_count[m] == mshr[i].arlen);  // last when count hits arlen
@@ -1412,10 +1468,9 @@ end
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
       // Read hit : from the cycle after the AR handshake until rlast is accepted
       if (rd_hit_active[m]) begin
-       automatic logic [$clog2(WORDS_PER_LINE)-1:0] base_word;
        automatic logic [$clog2(WORDS_PER_LINE)-1:0] cur_word;
-       base_word = get_word_index(rd_hit_addr_latched[m]);
-       cur_word  = base_word + rd_beat_count[m];       // walk the cache line
+       cur_word  = get_word_index(get_beat_addr(rd_hit_addr_latched[m], rd_hit_step_latched[m],
+                                                rd_beat_count[m]));   // walk the cache line
 
        rd_data_valid[m] = 1'b1;
        rd_data_last[m]  = (rd_beat_count[m] == rd_hit_arlen_latched[m]);  // last when count hits latched arlen
