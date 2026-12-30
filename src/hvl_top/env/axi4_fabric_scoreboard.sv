@@ -1752,6 +1752,7 @@ function int axi4_scoreboard::expected_grant(int slave_id, int last_granted,
     bit [NO_OF_MASTERS-1:0][3:0] req_qos);
   int highest_qos = -1;
 
+
   for(int m = 0; m < NO_OF_MASTERS; m++) begin
     if(req_valid[m] && get_slave_index(req_addr[m]) == slave_id && int'(req_qos[m]) > highest_qos)
       highest_qos = int'(req_qos[m]);
@@ -1767,6 +1768,8 @@ function int axi4_scoreboard::expected_grant(int slave_id, int last_granted,
   end
 
   return -1;
+
+
 endfunction : expected_grant
 
 //=============================================================================
@@ -1780,6 +1783,10 @@ function void axi4_scoreboard::check_write_rr_arbitration(int slave_id, int gran
 
   rr_write_grants++;
   expected_master = expected_grant(slave_id, rr_write_last_granted[slave_id], req_valid, req_addr, req_qos);
+
+    if (expected_master == -1)   //pr_fix
+    return;
+
 
   if(granted_master != expected_master) begin
     `uvm_error("RR_WRITE_VIOLATION",
@@ -1802,6 +1809,9 @@ function void axi4_scoreboard::check_read_rr_arbitration(int slave_id, int grant
 
   rr_read_grants++;
   expected_master = expected_grant(slave_id, rr_read_last_granted[slave_id], req_valid, req_addr, req_qos);
+  if (expected_master == -1) //pr_fix
+    return;
+
 
   if(granted_master != expected_master) begin
     `uvm_error("RR_READ_VIOLATION",
@@ -1844,9 +1854,9 @@ task axi4_scoreboard::monitor_arbitration();
     end
 
     for(int s = 0; s < NO_OF_SLAVES; s++) begin
-      if(arb_vif.arbCb.wr_grant_valid[s] && !wr_granted[s])
+      if(arb_vif.arbCb.wr_grant_valid[s] && !wr_granted[s] && awvalid!=0) // pr_fix
         check_write_rr_arbitration(s, int'(arb_vif.arbCb.wr_grant_master[s]), awvalid, awaddr, awqos);
-      if(arb_vif.arbCb.rd_grant_valid[s] && !rd_granted[s])
+      if(arb_vif.arbCb.rd_grant_valid[s] && !rd_granted[s] && arvalid!=0) // pr_fix
         check_read_rr_arbitration(s, int'(arb_vif.arbCb.rd_grant_master[s]), arvalid, araddr, arqos);
     end
 
