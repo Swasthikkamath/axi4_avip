@@ -128,6 +128,7 @@ module axi_interconnect_cache #(
     logic [EXT_ID_WIDTH-1:0]      cache_rid     [NO_OF_SLAVES];
     logic [1:0]                   cache_bresp   [NO_OF_SLAVES];
     logic [DATA_WIDTH-1:0]        cache_rdata   [NO_OF_SLAVES];
+    logic [(DATA_WIDTH/8)-1:0]    cache_rlanes  [NO_OF_SLAVES];
     logic [EXT_ID_WIDTH-1:0]      cache_rrid    [NO_OF_SLAVES]; // rid from cache to IC
     logic [1:0]                   cache_rresp   [NO_OF_SLAVES];
 
@@ -266,6 +267,7 @@ module axi_interconnect_cache #(
         .cache_rvalid   (cache_rvalid),
         .cache_rid      (cache_rrid),
         .cache_rdata    (cache_rdata),
+        .cache_rlanes   (cache_rlanes),
         .cache_rresp    (cache_rresp),
         .cache_rlast    (cache_rlast),
         .cache_rready   (cache_rready)
@@ -329,6 +331,7 @@ module axi_interconnect_cache #(
         .cache_rvalid   (cache_rvalid),
         .cache_rready   (cache_rready),
         .cache_rdata    (cache_rdata),
+        .cache_rlanes   (cache_rlanes),
         .cache_rid      (cache_rrid),
         .cache_rresp    (cache_rresp),
         .cache_rlast    (cache_rlast),

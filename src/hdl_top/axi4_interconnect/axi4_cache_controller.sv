@@ -58,6 +58,7 @@ module axi_cache_controller #(
   output logic [NO_OF_SLAVES-1:0]       cache_rvalid,
   input  logic [NO_OF_SLAVES-1:0]       cache_rready,
   output logic [DATA_WIDTH-1:0]         cache_rdata   [NO_OF_SLAVES],
+  output logic [(DATA_WIDTH/8)-1:0]     cache_rlanes  [NO_OF_SLAVES],   // lanes of cache_rdata that belong to the beat
   output logic [EXT_ID_WIDTH-1:0]       cache_rid     [NO_OF_SLAVES],
   output logic [1:0]                    cache_rresp   [NO_OF_SLAVES],
   output logic [NO_OF_SLAVES-1:0]       cache_rlast,
@@ -377,7 +378,6 @@ module axi_cache_controller #(
   logic [7:0]                        rd_hit_arlen_latched[NO_OF_SLAVES];
   logic [2:0]                        rd_hit_step_latched [NO_OF_SLAVES];
   logic [(DATA_WIDTH/8)-1:0]         rd_lanes     [NO_OF_SLAVES];   // valid lanes of the read beat
-  logic [DATA_WIDTH-1:0]             rd_data_hold [NO_OF_SLAVES];   // read data of the previous beat
   logic [EXT_ID_WIDTH-1:0]           rd_hit_id_latched   [NO_OF_SLAVES];
   logic [$clog2(ASSOCIATIVITY)-1:0]  rd_hit_way_latched  [NO_OF_SLAVES];
 
@@ -1432,15 +1432,11 @@ end
 
   always_ff @(posedge aclk or negedge aresetn) begin
     if (!aresetn) begin
-        for (int m = 0; m < NO_OF_SLAVES; m++) begin
+        for (int m = 0; m < NO_OF_SLAVES; m++)
             rd_beat_count[m] <= '0;
-            rd_data_hold[m]  <= '0;
-        end
     end else begin
         for (int m = 0; m < NO_OF_SLAVES; m++) begin
             if (cache_rvalid[m] && cache_rready[m]) begin
-              // Kept for the next beat, every burst starts from 0
-              rd_data_hold[m] <= cache_rlast[m] ? '0 : cache_rdata[m];
               $display("READ DATA HANDSHAKE rvalid=%0d rready=%0d slave=%0d",cache_rvalid[m],cache_rready[m],m);
               if (cache_rlast[m]) begin
                   rd_beat_count[m] <= '0; // reset after last beat
@@ -1516,10 +1512,8 @@ end
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
       cache_rvalid[m] = rd_data_valid[m];
       cache_rlast[m]  = rd_data_last[m];
-      // A beat changes only its own lanes, the others keep the data of the earlier beats
-      for (int b = 0; b < DATA_WIDTH/8; b++)
-        cache_rdata[m][8*b +: 8] = rd_lanes[m][b] ? rd_cache_data[m][8*b +: 8]
-                                                  : rd_data_hold[m][8*b +: 8];
+      cache_rdata[m]  = rd_cache_data[m];
+      cache_rlanes[m] = rd_lanes[m];
       cache_rresp[m]  = rd_resp[m];
       cache_rid[m]    = rd_data_id[m];
     end

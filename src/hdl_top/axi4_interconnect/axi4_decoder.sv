@@ -92,6 +92,7 @@ module axi4_decoder #(
  
     input  logic [NO_OF_SLAVES-1:0]       cache_rvalid,
     input  logic [DATA_WIDTH-1:0]         cache_rdata   [NO_OF_SLAVES],
+    input  logic [(DATA_WIDTH/8)-1:0]     cache_rlanes  [NO_OF_SLAVES],
     input  logic [EXT_ID_WIDTH-1:0]       cache_rid     [NO_OF_SLAVES],
     input  logic [1:0]                    cache_rresp   [NO_OF_SLAVES],
     input  logic [NO_OF_SLAVES-1:0]       cache_rlast
@@ -133,6 +134,10 @@ module axi4_decoder #(
     logic [SLAVE_IDX_BITS-1:0]       r_hold_slave [NO_OF_MASTERS];
     logic [NO_OF_MASTERS-1:0]        b_hold;
     logic [NO_OF_MASTERS-1:0]        r_hold;
+
+    // Last read data each master accepted. RDATA keeps it between reads, and a beat
+    // changes only its own byte lanes
+    logic [DATA_WIDTH-1:0]           r_data_hold  [NO_OF_MASTERS];
 
     // Handshakes per slave port
     logic [NO_OF_SLAVES-1:0] aw_done, w_done, b_done, ar_done, r_done;
@@ -226,7 +231,7 @@ module axi4_decoder #(
             m_bid[m]     = '0;
             m_arready[m] = '0;
             m_rvalid[m]  = '0;
-            m_rdata[m]   = '0;
+            m_rdata[m]   = r_data_hold[m];
             m_rresp[m]   = '0;
             m_rid[m]     = '0;
             m_rlast[m]   = '0;
@@ -285,7 +290,9 @@ module axi4_decoder #(
             end
             if (r_found) begin
                 m_rvalid[m]            = cache_rvalid[r_sel[m]];
-                m_rdata[m]             = cache_rdata[r_sel[m]];
+                for (int b = 0; b < DATA_WIDTH/8; b++)
+                    if (cache_rvalid[r_sel[m]] && cache_rlanes[r_sel[m]][b])
+                        m_rdata[m][8*b +: 8] = cache_rdata[r_sel[m]][8*b +: 8];
                 m_rresp[m]             = cache_rresp[r_sel[m]];
                 m_rlast[m]             = cache_rlast[r_sel[m]];
                 m_rid[m]               = cache_rid[r_sel[m]][ID_WIDTH-1:0];
@@ -361,8 +368,10 @@ module axi4_decoder #(
                 rd_owner_id[s]      <= '0;
                 rd_before[s]        <= '0;
             end
-            for (int m = 0; m < NO_OF_MASTERS; m++)
+            for (int m = 0; m < NO_OF_MASTERS; m++) begin
                 r_hold_slave[m] <= '0;
+                r_data_hold[m]  <= '0;
+            end
             rd_slave_busy <= '0;
             r_hold        <= '0;
         end else begin
@@ -392,6 +401,8 @@ module axi4_decoder #(
             for (int m = 0; m < NO_OF_MASTERS; m++) begin
                 r_hold[m]       <= m_rvalid[m] && !(m_rready[m] && m_rlast[m]);
                 r_hold_slave[m] <= r_sel[m];
+                if (m_rvalid[m] && m_rready[m])
+                    r_data_hold[m] <= m_rdata[m];
             end
         end
     end
