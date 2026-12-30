@@ -351,6 +351,20 @@ module axi_cache_controller #(
     return lanes;
   endfunction
 
+  // Lanes a read beat drives. An unaligned first beat has no data below its address
+  function automatic logic [(DATA_WIDTH/8)-1:0] get_read_lanes(
+    input logic [ADDRESS_WIDTH-1:0] addr,
+    input logic [2:0]               step_size,
+    input logic [7:0]               beat
+  );
+    logic [(DATA_WIDTH/8)-1:0]      lanes;
+    lanes = get_beat_lanes(addr, step_size, beat);
+    if (beat == 0)
+      for (int b = 0; b < DATA_WIDTH/8; b++)
+        if (b < int'(addr[OFFSET_BITS-1:0]) % (DATA_WIDTH/8)) lanes[b] = 1'b0;
+    return lanes;
+  endfunction
+
   // =========================================================================
   // ADDRESS BREAKDOWN SIGNALS
   // =========================================================================
@@ -362,6 +376,8 @@ module axi_cache_controller #(
     logic [ADDRESS_WIDTH-1:0]          rd_hit_addr_latched [NO_OF_SLAVES];
   logic [7:0]                        rd_hit_arlen_latched[NO_OF_SLAVES];
   logic [2:0]                        rd_hit_step_latched [NO_OF_SLAVES];
+  logic [(DATA_WIDTH/8)-1:0]         rd_lanes     [NO_OF_SLAVES];   // valid lanes of the read beat
+  logic [DATA_WIDTH-1:0]             rd_data_hold [NO_OF_SLAVES];   // read data of the previous beat
   logic [EXT_ID_WIDTH-1:0]           rd_hit_id_latched   [NO_OF_SLAVES];
   logic [$clog2(ASSOCIATIVITY)-1:0]  rd_hit_way_latched  [NO_OF_SLAVES];
 
@@ -1416,11 +1432,15 @@ end
 
   always_ff @(posedge aclk or negedge aresetn) begin
     if (!aresetn) begin
-        for (int m = 0; m < NO_OF_SLAVES; m++)
+        for (int m = 0; m < NO_OF_SLAVES; m++) begin
             rd_beat_count[m] <= '0;
+            rd_data_hold[m]  <= '0;
+        end
     end else begin
         for (int m = 0; m < NO_OF_SLAVES; m++) begin
             if (cache_rvalid[m] && cache_rready[m]) begin
+              // Kept for the next beat, every burst starts from 0
+              rd_data_hold[m] <= cache_rlast[m] ? '0 : cache_rdata[m];
               $display("READ DATA HANDSHAKE rvalid=%0d rready=%0d slave=%0d",cache_rvalid[m],cache_rready[m],m);
               if (cache_rlast[m]) begin
                   rd_beat_count[m] <= '0; // reset after last beat
@@ -1443,6 +1463,7 @@ end
       rd_data_valid[m] = 1'b0;
       rd_data_last[m]  = 1'b0;
       rd_cache_data[m] = '0;
+      rd_lanes[m]      = '0;
       rd_resp[m]       = 2'b00;
       rd_data_id[m]    = '0;
     end
@@ -1461,6 +1482,9 @@ end
     rd_resp[m]       = mshr[i].resp_code;
     rd_cache_data[m] = mshr[i].alloc ? data_array[mshr[i].index][mshr[i].way][cur_word]
                                      : mshr[i].wdata_buf[cur_word];   // forwarded read
+    rd_lanes[m]      = get_read_lanes(mshr[i].addr,
+                                      get_step_size(mshr[i].axsize, mshr[i].axburst),
+                                      rd_beat_count[m]);
 
     $display("[%0t] RGEN(miss): master=%0d beat=%0d/%0d word=%0d rdata=0x%0h rlast=%0b",$time, m, rd_beat_count[m], mshr[i].arlen, cur_word, rd_cache_data[m], rd_data_last[m]);
   end
@@ -1480,6 +1504,7 @@ end
        $display("[RGEN_HIT_ID_CHECK] time=%0t slave_port=%0d rd_data_id=0x%0h rd_hit_id_latched=0x%0h",
           $time, m, rd_data_id[m], rd_hit_id_latched[m]);
        rd_cache_data[m] = data_array[get_index(rd_hit_addr_latched[m])][rd_hit_way_latched[m]][cur_word];
+       rd_lanes[m]      = get_read_lanes(rd_hit_addr_latched[m], rd_hit_step_latched[m], rd_beat_count[m]);
 
        $display("[%0t] RGEN(hit): master=%0d beat=%0d/%0d word=%0d rdata=0x%0h rlast=%0b",
                  $time, m, rd_beat_count[m], rd_hit_arlen_latched[m], cur_word, rd_cache_data[m], rd_data_last[m]);
@@ -1491,7 +1516,10 @@ end
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
       cache_rvalid[m] = rd_data_valid[m];
       cache_rlast[m]  = rd_data_last[m];
-      cache_rdata[m]  = rd_cache_data[m];
+      // A beat changes only its own lanes, the others keep the data of the earlier beats
+      for (int b = 0; b < DATA_WIDTH/8; b++)
+        cache_rdata[m][8*b +: 8] = rd_lanes[m][b] ? rd_cache_data[m][8*b +: 8]
+                                                  : rd_data_hold[m][8*b +: 8];
       cache_rresp[m]  = rd_resp[m];
       cache_rid[m]    = rd_data_id[m];
     end
