@@ -589,39 +589,8 @@ function void axi4_scoreboard::build_phase(uvm_phase phase);
     rr_read_last_granted[s] = -1;
   end
 
-begin
-    int i;
-    longint unsigned addr;
-    longint unsigned start_addr;
-    longint unsigned end_addr;
-
-    for(i = 0; i < NO_OF_SLAVES; i++) begin
-      start_addr = SLAVE_START_ADDR[i];
-      end_addr   = SLAVE_END_ADDR[i];
-
-      for(addr = 0; addr < NO_OF_SLAVES*(2**SLAVE_MEMORY_SIZE); addr++) begin
-        if(addr < 4096)
-          referenceData[i][addr] = {4'hA, addr[3:0]};
-        else
-          referenceData[i][addr] = {4'hB, addr[3:0]};
-      end
-
-      `uvm_info("SCB_REFMEM_INIT",
-        $sformatf("Slave[%0d] referenceData seeded: 0x%0h - 0x%0h (whole address map, split at 4096)",
-                  i, start_addr, end_addr),
-        UVM_LOW)
-    end
-  end
-  // Print the first two bytes of every slave window, to compare with the slave memory
-  for(int s = 0; s < NO_OF_SLAVES; s++) begin
-    longint unsigned first_addr;
-    first_addr = SLAVE_START_ADDR[s];
-    `uvm_info("SCB_REFMEM_DEBUG",
-      $sformatf("Slave[%0d] range: START=0x%0h END=0x%0h | first bytes = 0x%0h 0x%0h",
-        s, SLAVE_START_ADDR[s], SLAVE_END_ADDR[s],
-        referenceData[s][first_addr], referenceData[s][first_addr + 1]),
-      UVM_LOW)
-  end
+  // referenceData starts empty. A byte that was never written is expected to read as 0,
+  // the same as the slave memory
 endfunction : build_phase
 
 function void axi4_scoreboard::check_phase(uvm_phase phase);

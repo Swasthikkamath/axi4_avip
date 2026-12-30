@@ -153,10 +153,6 @@
   function void axi4_slave_driver_proxy::end_of_elaboration_phase(uvm_phase phase);
     super.end_of_elaboration_phase(phase);
     axi4_slave_mem_h = axi4_slave_memory::type_id::create("axi4_slave_mem_h");
-`ifdef AXI_MODE_b2b
-    // Same start-up contents as the reference memory of the fabric scoreboard
-    axi4_slave_mem_h.preload(axi4_slave_agent_cfg_h.min_address,axi4_slave_agent_cfg_h.max_address);
-`endif
     // The bfm is looked up here because the config handle is set in connect_phase
     if(!uvm_config_db #(virtual axi4_slave_driver_bfm)::get(this,"",$sformatf("axi4_slave_driver_bfm_%0d",axi4_slave_agent_cfg_h.slave_id),axi4_slave_drv_bfm_h)) begin
       `uvm_fatal(get_type_name(),"Cannot get axi4_slave_driver_bfm handle from uvm_config_db - was it set() in hdl_top/agent?");
@@ -695,7 +691,14 @@
 
           end 
           else begin 
+`ifdef AXI_MODE_b2b
+            // The fabric reads the whole line on a write miss, so a byte that was never
+            // written reads as 0 with OKAY. Only an address outside this slave is an error
+            if(!(addr inside {[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]}))
+              struct_read_packet.rresp[0] = READ_SLVERR;
+`else
             struct_read_packet.rresp[0] = READ_SLVERR;
+`endif
             `uvm_info(get_type_name(),$sformatf("SLAVE WRAP READ THE DATA DOESNT EXIST READ FROM %0d",addr),UVM_HIGH)
             struct_read_packet.rdata[0][8*k +:8] = '0;
             addr++;
@@ -735,7 +738,14 @@
             else begin
               `uvm_info(get_type_name(),$sformatf("SLAVE WRAP READ THE DATA DOESNT EXIST READ FROM %0d",k_t),UVM_HIGH)
 
+`ifdef AXI_MODE_b2b
+              // The fabric reads the whole line on a write miss, so a byte that was never
+              // written reads as 0 with OKAY. Only an address outside this slave is an error
+              if(!(k_t inside {[axi4_slave_agent_cfg_h.min_address :axi4_slave_agent_cfg_h.max_address]}))
+                struct_read_packet.rresp[0] = READ_SLVERR;
+`else
               struct_read_packet.rresp[0] = READ_SLVERR;
+`endif
               struct_read_packet.rdata[0][8*k +:8] = '0;
               k_t++;
             end 
