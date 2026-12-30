@@ -43,8 +43,13 @@ package axi4_globals_pkg;
 
   //Parameter: NO_OF_SLAVES
   //Used to set number of slaves required
+  //  b2b : 2 by default. Override without editing this file, also together with the
+  //        masters: make compile MODE=b2b args=+B2B_MASTERS=1+B2B_SLAVES=1
 `ifdef AXI_MODE_b2b
-  parameter int NO_OF_SLAVES = 2;
+  `ifndef B2B_SLAVES
+    `define B2B_SLAVES 2
+  `endif
+  parameter int NO_OF_SLAVES = `B2B_SLAVES;
 `else
   parameter int NO_OF_SLAVES = 1;
 `endif

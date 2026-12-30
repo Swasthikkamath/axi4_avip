@@ -5,9 +5,10 @@
 // Class: axi4_fabric_cache_master_tx
 // Fabric transaction with every legal AxCACHE value : device, non cacheable, write through
 // and write back, each with and without allocate.
-// The addresses stay in 4 cache sets, so that the masters meet on the same lines and a set
-// is asked for more lines than it has ways. This gives hits, write backs, and forwarded
-// requests that find a clean or a dirty copy in the cache.
+// The addresses stay in 4 cache sets, so that requests meet on the same lines. This gives
+// hits, and forwarded requests that find a clean or a dirty copy in the cache.
+// With 2 or more slaves a set is also asked for more lines than it has ways, which gives
+// evictions. The 4 KB of one slave fit in the cache, so one slave has no evictions.
 //--------------------------------------------------------------------------------------------
 class axi4_fabric_cache_master_tx extends axi4_fabric_master_tx;
   `uvm_object_utils(axi4_fabric_cache_master_tx)

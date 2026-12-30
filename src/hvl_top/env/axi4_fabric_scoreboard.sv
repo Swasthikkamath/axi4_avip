@@ -612,26 +612,16 @@ begin
         UVM_LOW)
     end
   end
-  // ---- DEBUG: verify slave 1 actually covers 0x1000 and is populated ----
-  `uvm_info("SCB_REFMEM_DEBUG",
-    $sformatf("Slave[1] range: START=0x%0h END=0x%0h | exists(0x1000)=%0b exists(0x1001)=%0b val(0x1001)=0x%0h",
-      SLAVE_START_ADDR[1], SLAVE_END_ADDR[1],
-      referenceData[1].exists(64'h1000),
-      referenceData[1].exists(64'h1001),
-      referenceData[1].exists(64'h1001) ? referenceData[1][64'h1001] : 8'hFF),
-    UVM_LOW)
-
-     `uvm_info("SCB_REFMEM_DEBUG2",
-    $sformatf("Slave[1] exists(0x1001)=%0b val(0x1001)=0x%0h  exists(0x1000)=%0b val(0x1000)=0x%0h",
-      referenceData[1].exists(64'h1001),
-      referenceData[1].exists(64'h1001) ? referenceData[1][64'h1001] : 8'hFF,
-      referenceData[1].exists(64'h1000),
-      referenceData[1].exists(64'h1000) ? referenceData[1][64'h1000] : 8'hFF),
-    UVM_LOW)
-    
-  $display("*** DEBUG3_CHECK: exists(0x1001)=%0d val(0x1001)=0x%0h ***",
-  referenceData[1].exists(64'h1001),
-  referenceData[1].exists(64'h1001) ? referenceData[1][64'h1001] : 8'hFF);
+  // Print the first two bytes of every slave window, to compare with the slave memory
+  for(int s = 0; s < NO_OF_SLAVES; s++) begin
+    longint unsigned first_addr;
+    first_addr = SLAVE_START_ADDR[s];
+    `uvm_info("SCB_REFMEM_DEBUG",
+      $sformatf("Slave[%0d] range: START=0x%0h END=0x%0h | first bytes = 0x%0h 0x%0h",
+        s, SLAVE_START_ADDR[s], SLAVE_END_ADDR[s],
+        referenceData[s][first_addr], referenceData[s][first_addr + 1]),
+      UVM_LOW)
+  end
 endfunction : build_phase
 
 function void axi4_scoreboard::check_phase(uvm_phase phase);
@@ -3139,13 +3129,13 @@ task axi4_scoreboard::axi4_write_address_comparison(
   input int            master_id,
   input int            slave_id
 );
-  logic [$clog2(NO_OF_MASTERS)+ID_WIDTH-1:0] exp_id;
+  logic [EXT_ID_WIDTH-1:0] exp_id;
 
   // ------------------------------------------------------------------
   // R1 — AWID
   // ------------------------------------------------------------------
   // The slave side ID is {master, local id}, same as for ARID in R14
-  exp_id = {master_id[$clog2(NO_OF_MASTERS)-1:0], exp_tx.awid[ID_WIDTH-1:0]};
+  exp_id = EXT_ID_WIDTH'({master_id, exp_tx.awid[ID_WIDTH-1:0]});
   if(exp_id === act_tx.awid) begin
     byte_data_cmp_verified_awid_count++;
     `uvm_info("AW_CMP_AWID_OK",
@@ -3457,13 +3447,13 @@ task axi4_scoreboard::axi4_write_response_comparison(
   input int            master_id,
   input int            slave_id
 );
-  logic [$clog2(NO_OF_MASTERS)+ID_WIDTH-1:0] exp_id;
+  logic [EXT_ID_WIDTH-1:0] exp_id;
 
   // ------------------------------------------------------------------
   // R12 — BID must echo AWID
   // ------------------------------------------------------------------
   // The slave side ID is {master, local id}, same as for ARID in R14
-  exp_id = {master_id[$clog2(NO_OF_MASTERS)-1:0], exp_tx.awid[ID_WIDTH-1:0]};
+  exp_id = EXT_ID_WIDTH'({master_id, exp_tx.awid[ID_WIDTH-1:0]});
   if(act_tx.bid === exp_id) begin
     byte_data_cmp_verified_bid_count++;
     `uvm_info("B_CMP_BID_OK",
@@ -3543,11 +3533,11 @@ task axi4_scoreboard::axi4_read_address_comparison(
   // so reconstruct the expected combined ID before comparing.
   // ------------------------------------------------------------------
 begin
-  logic [$clog2(NO_OF_MASTERS)+ID_WIDTH-1:0] expected_combined_arid;
+  logic [EXT_ID_WIDTH-1:0] expected_combined_arid;
   logic [ID_WIDTH-1:0] local_arid;
 
   local_arid = exp_tx.arid[ID_WIDTH-1:0];   // force down to just the local 4 bits
-  expected_combined_arid = {master_id[$clog2(NO_OF_MASTERS)-1:0], local_arid};
+  expected_combined_arid = EXT_ID_WIDTH'({master_id, local_arid});
 
   $display("*** ARID_DEBUG: master_id=%0d exp_tx.arid=0x%0h local_arid=0x%0h expected_combined_arid=0x%0h act_tx.arid=0x%0h ***",
     master_id, exp_tx.arid, local_arid, expected_combined_arid, act_tx.arid);

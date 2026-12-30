@@ -109,6 +109,8 @@ module axi_cache_controller #(
   // =========================================================================
   // DERIVED PARAMETERS
   // =========================================================================
+  // At least one bit, so that one slave also works
+  localparam int SLAVE_IDX_BITS   = (NO_OF_SLAVES > 1) ? $clog2(NO_OF_SLAVES) : 1;
   localparam int OFFSET_BITS      = $clog2(CACHE_LINE_SIZE);
   localparam int INDEX_BITS       = $clog2(NUM_SETS);
   localparam int TAG_BITS         = ADDRESS_WIDTH - OFFSET_BITS - INDEX_BITS;
@@ -210,10 +212,10 @@ module axi_cache_controller #(
   // =========================================================================
   // SLAVE ADDRESS DECODE
   // =========================================================================
-  function automatic logic [$clog2(NO_OF_SLAVES)-1:0] decode_slave(
+  function automatic logic [SLAVE_IDX_BITS-1:0] decode_slave(
     input logic [ADDRESS_WIDTH-1:0] addr_in
   );
-    logic [$clog2(NO_OF_SLAVES)-1:0] slave_id;
+    logic [SLAVE_IDX_BITS-1:0] slave_id;
     slave_id = '1;
     for (int i = 0; i < NO_OF_SLAVES; i++) begin
       if (addr_in >= (i * (1 << SLAVE_MEM_SIZE)) &&
@@ -232,12 +234,12 @@ module axi_cache_controller #(
     logic valid;
     logic is_write;
     logic done;
-    logic [$clog2(NO_OF_SLAVES)-1:0]   master;
+    logic [SLAVE_IDX_BITS-1:0]   master;
     logic [ADDRESS_WIDTH-1:0]           addr;
     logic [INDEX_BITS-1:0]              index;
     logic [TAG_BITS-1:0]                tag;
     logic [$clog2(ASSOCIATIVITY)-1:0]   way;
-    logic [$clog2(NO_OF_SLAVES)-1:0]    slave;
+    logic [SLAVE_IDX_BITS-1:0]    slave;
     logic [$clog2(WORDS_PER_LINE)-1:0]  beat;
     logic [EXT_ID_WIDTH-1:0]            axi_id;
     logic needs_writeback;
@@ -422,7 +424,7 @@ module axi_cache_controller #(
   logic                              wb_active;
   logic                              wb_fwd;      // forwarded write, not a write back
   logic [$clog2(NUM_MSHR)-1:0]       wb_mshr_id;
-  logic [$clog2(NO_OF_SLAVES)-1:0]   wb_slave;
+  logic [SLAVE_IDX_BITS-1:0]   wb_slave;
   logic [$clog2(WORDS_PER_LINE)-1:0] wb_beat;
   logic                              wb_last;
 
@@ -1056,7 +1058,7 @@ end
               if (!mshr[i].valid) begin
                 mshr[i].valid           <= 1'b1;
                 mshr[i].is_write        <= 1'b0;
-                mshr[i].master          <= m[$clog2(NO_OF_SLAVES)-1:0];
+                mshr[i].master          <= SLAVE_IDX_BITS'(m);
                 mshr[i].addr            <= rd_req_addr[m];
                 mshr[i].index           <= rd_index[m];
                 mshr[i].tag             <= rd_tag[m];
@@ -1100,7 +1102,7 @@ end
               if (!mshr[i].valid) begin
                 mshr[i].valid           <= 1'b1;
                 mshr[i].is_write        <= 1'b1;
-                mshr[i].master          <= m[$clog2(NO_OF_SLAVES)-1:0];
+                mshr[i].master          <= SLAVE_IDX_BITS'(m);
                 mshr[i].addr            <= wr_req_addr[m];
                 mshr[i].index           <= wr_index[m];
                 mshr[i].tag             <= wr_tag[m];

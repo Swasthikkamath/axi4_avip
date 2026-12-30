@@ -97,6 +97,10 @@ module axi4_decoder #(
     input  logic [NO_OF_SLAVES-1:0]       cache_rlast
 );
  
+    // Index widths, at least one bit so that one master or one slave also works
+    localparam int OWNER_BITS     = (NO_OF_MASTERS > 1) ? $clog2(NO_OF_MASTERS) : 1;
+    localparam int SLAVE_IDX_BITS = (NO_OF_SLAVES  > 1) ? $clog2(NO_OF_SLAVES)  : 1;
+
     // Granted master of each slave port, -1 when there is no grant
     int wr_active_master [NO_OF_SLAVES];
     int wr_prev_grant    [NO_OF_SLAVES];
@@ -107,9 +111,9 @@ module axi4_decoder #(
     // address handshake to the last response handshake. Its owner is kept here.
     logic [NO_OF_SLAVES-1:0] wr_slave_busy;
     logic [NO_OF_SLAVES-1:0] rd_slave_busy;
-    logic [MASTER_BITS-1:0]  wr_owner    [NO_OF_SLAVES];
+    logic [OWNER_BITS-1:0]   wr_owner    [NO_OF_SLAVES];
     logic [ID_WIDTH-1:0]     wr_owner_id [NO_OF_SLAVES];
-    logic [MASTER_BITS-1:0]  rd_owner    [NO_OF_SLAVES];
+    logic [OWNER_BITS-1:0]   rd_owner    [NO_OF_SLAVES];
     logic [ID_WIDTH-1:0]     rd_owner_id [NO_OF_SLAVES];
 
     // Order. Bit t of entry s is set while slave port t holds an older transaction
@@ -123,10 +127,10 @@ module axi4_decoder #(
 
     // Response selected for each master. It is held until it is accepted, a read
     // burst until its last beat, so that a second slave cannot replace it.
-    logic [$clog2(NO_OF_SLAVES)-1:0] b_sel        [NO_OF_MASTERS];
-    logic [$clog2(NO_OF_SLAVES)-1:0] r_sel        [NO_OF_MASTERS];
-    logic [$clog2(NO_OF_SLAVES)-1:0] b_hold_slave [NO_OF_MASTERS];
-    logic [$clog2(NO_OF_SLAVES)-1:0] r_hold_slave [NO_OF_MASTERS];
+    logic [SLAVE_IDX_BITS-1:0]       b_sel        [NO_OF_MASTERS];
+    logic [SLAVE_IDX_BITS-1:0]       r_sel        [NO_OF_MASTERS];
+    logic [SLAVE_IDX_BITS-1:0]       b_hold_slave [NO_OF_MASTERS];
+    logic [SLAVE_IDX_BITS-1:0]       r_hold_slave [NO_OF_MASTERS];
     logic [NO_OF_MASTERS-1:0]        b_hold;
     logic [NO_OF_MASTERS-1:0]        r_hold;
 
@@ -174,7 +178,7 @@ module axi4_decoder #(
                     m = wr_active_master[s];
                     if (map_slave_addr(m_awaddr[m]) == s) begin
                         cache_awvalid[s] = m_awvalid[m];
-                        cache_awid[s]    = {m[MASTER_BITS-1:0], m_awid[m]};
+                        cache_awid[s]    = EXT_ID_WIDTH'({m, m_awid[m]});
                         cache_awaddr[s]  = m_awaddr[m];
                         cache_awlen[s]   = m_awlen[m];
                         cache_awsize[s]  = m_awsize[m];
@@ -196,7 +200,7 @@ module axi4_decoder #(
                     int m;
                     m = rd_active_master[s];
                     cache_arvalid[s] = m_arvalid[m];
-                    cache_arid[s]    = {m[MASTER_BITS-1:0], m_arid[m]};
+                    cache_arid[s]    = EXT_ID_WIDTH'({m, m_arid[m]});
                     cache_araddr[s]  = m_araddr[m];
                     cache_arlen[s]   = m_arlen[m];
                     cache_arsize[s]  = m_arsize[m];
@@ -255,7 +259,7 @@ module axi4_decoder #(
                     if (!b_found && cache_bvalid[s] && wr_slave_busy[s] &&
                         int'(wr_owner[s]) == m && wr_before[s] == '0) begin
                         b_found  = 1'b1;
-                        b_sel[m] = s[$clog2(NO_OF_SLAVES)-1:0];
+                        b_sel[m] = SLAVE_IDX_BITS'(s);
                     end
                 end
             end
@@ -275,7 +279,7 @@ module axi4_decoder #(
                     if (!r_found && cache_rvalid[s] && rd_slave_busy[s] &&
                         int'(rd_owner[s]) == m && rd_before[s] == '0) begin
                         r_found  = 1'b1;
-                        r_sel[m] = s[$clog2(NO_OF_SLAVES)-1:0];
+                        r_sel[m] = SLAVE_IDX_BITS'(s);
                     end
                 end
             end
@@ -315,13 +319,13 @@ module axi4_decoder #(
                     wr_active_master[s] <= -1;
                     wr_slave_busy[s]    <= 1'b1;
                     w_pending[s]        <= 1'b1;
-                    wr_owner[s]         <= cache_awid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                    wr_owner[s]         <= OWNER_BITS'(cache_awid[s] >> ID_WIDTH);
                     wr_owner_id[s]      <= cache_awid[s][ID_WIDTH-1:0];
                     for (int t = 0; t < NO_OF_SLAVES; t++) begin
                         wr_before[s][t] <= (t != s) && wr_slave_busy[t] && !b_done[t] &&
                                            {wr_owner[t], wr_owner_id[t]} == cache_awid[s];
                         w_before[s][t]  <= (t != s) && w_pending[t] && !w_done[t] &&
-                                           wr_owner[t] == cache_awid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                                           wr_owner[t] == OWNER_BITS'(cache_awid[s] >> ID_WIDTH);
                     end
                 end else begin
                     wr_before[s] <= wr_before[s] & ~b_done;
@@ -367,7 +371,7 @@ module axi4_decoder #(
                     $display("DECODER_AR_HANDSHAKE T=%0t Slave=%0d Master=%0d ID=%h",$time, s, rd_active_master[s], cache_arid[s]);
                     rd_active_master[s] <= -1;
                     rd_slave_busy[s]    <= 1'b1;
-                    rd_owner[s]         <= cache_arid[s][EXT_ID_WIDTH-1 -: MASTER_BITS];
+                    rd_owner[s]         <= OWNER_BITS'(cache_arid[s] >> ID_WIDTH);
                     rd_owner_id[s]      <= cache_arid[s][ID_WIDTH-1:0];
                     for (int t = 0; t < NO_OF_SLAVES; t++)
                         rd_before[s][t] <= (t != s) && rd_slave_busy[t] && !r_done[t] &&
