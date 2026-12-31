@@ -8,7 +8,7 @@ module axi_cache_controller #(
   parameter int SLAVE_MEM_SIZE  = 12,
 
   // Cache parameters
-  parameter int CACHE_LINE_SIZE = 4 * (DATA_WIDTH/8),   // 4 bus words
+  parameter int CACHE_LINE_SIZE = 64,                   // bytes, at least one bus word
   parameter int NUM_SETS        = 64,
   parameter int ASSOCIATIVITY   = 4,
   parameter int NUM_MSHR        = 4,
@@ -116,7 +116,8 @@ module axi_cache_controller #(
   localparam int INDEX_BITS       = $clog2(NUM_SETS);
   localparam int TAG_BITS         = ADDRESS_WIDTH - OFFSET_BITS - INDEX_BITS;
   localparam int WORDS_PER_LINE   = CACHE_LINE_SIZE / (DATA_WIDTH / 8);
-  localparam int WORD_OFFSET_BITS = $clog2(WORDS_PER_LINE);
+  // At least one bit, so that a line of one word also works
+  localparam int WORD_OFFSET_BITS = (WORDS_PER_LINE > 1) ? $clog2(WORDS_PER_LINE) : 1;
   localparam logic [2:0] BUS_SIZE = 3'($clog2(DATA_WIDTH/8));   // AxSIZE of a full bus word
 
   // =========================================================================
@@ -309,12 +310,10 @@ module axi_cache_controller #(
     return addr[OFFSET_BITS-1:0];
   endfunction
 
-  function automatic logic [$clog2(WORDS_PER_LINE)-1:0] get_word_index(
+  function automatic logic [WORD_OFFSET_BITS-1:0] get_word_index(
     input logic [ADDRESS_WIDTH-1:0] addr
   );
-    logic [OFFSET_BITS-1:0] byte_offset;
-    byte_offset = get_offset(addr);
-    return byte_offset[OFFSET_BITS-1 : $clog2(DATA_WIDTH/8)];
+    return WORD_OFFSET_BITS'(int'(get_offset(addr)) / (DATA_WIDTH/8));
   endfunction
 
   // Size a burst steps with inside the line. An INCR burst steps with its AxSIZE, so
@@ -372,7 +371,6 @@ module axi_cache_controller #(
   // =========================================================================
   logic [TAG_BITS-1:0]               rd_tag      [NO_OF_SLAVES];
   logic [INDEX_BITS-1:0]             rd_index    [NO_OF_SLAVES];
-  logic [$clog2(WORDS_PER_LINE)-1:0] rd_word_idx [NO_OF_SLAVES];
   logic [$clog2(ASSOCIATIVITY)-1:0]  rd_hit_way  [NO_OF_SLAVES];
   logic [7:0] rd_beat_count [NO_OF_SLAVES];   //for read data beat count tracking
     logic [ADDRESS_WIDTH-1:0]          rd_hit_addr_latched [NO_OF_SLAVES];
@@ -384,7 +382,6 @@ module axi_cache_controller #(
 
   logic [TAG_BITS-1:0]               wr_tag      [NO_OF_SLAVES];
   logic [INDEX_BITS-1:0]             wr_index    [NO_OF_SLAVES];
-  logic [$clog2(WORDS_PER_LINE)-1:0] wr_word_idx [NO_OF_SLAVES];
   logic [$clog2(ASSOCIATIVITY)-1:0]  wr_hit_way  [NO_OF_SLAVES];
 
   genvar gm;
@@ -393,7 +390,6 @@ module axi_cache_controller #(
       always_comb begin
         rd_tag[gm]      = get_tag(rd_req_addr[gm]);
         rd_index[gm]    = get_index(rd_req_addr[gm]);
-        rd_word_idx[gm] = get_word_index(rd_req_addr[gm]);
       end
     end
   endgenerate
@@ -403,7 +399,6 @@ module axi_cache_controller #(
       always_comb begin
         wr_tag[gm]      = get_tag(wr_req_addr[gm]);
         wr_index[gm]    = get_index(wr_req_addr[gm]);
-        wr_word_idx[gm] = get_word_index(wr_req_addr[gm]);
       end
     end
   endgenerate
@@ -1069,7 +1064,7 @@ end
             mshr[i].beat <= mshr[i].beat + 1'b1;
             // Forwarded read : the data stays in the MSHR, not in the cache
             if (!mshr[i].alloc) begin
-              automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
+              automatic logic [WORD_OFFSET_BITS-1:0] word;
               automatic logic [2:0]                        step_size;
               automatic logic [(DATA_WIDTH/8)-1:0]         lanes;
               step_size  = get_step_size(mshr[i].axsize, mshr[i].axburst);
@@ -1097,7 +1092,7 @@ for (int i = 0; i < NUM_MSHR; i++) begin
     // Each MSHR listens to its own master port directly
     // No w_owner/w_locked check needed for miss path
     if (wr_data_valid_g[m] && cache_wready[m] && mshr[i].axi_id == w_locked_id[m]) begin
-      automatic logic [$clog2(WORDS_PER_LINE)-1:0] widx;
+      automatic logic [WORD_OFFSET_BITS-1:0] widx;
       widx = get_word_index(get_beat_addr(mshr[i].addr,
                                           get_step_size(mshr[i].axsize, mshr[i].axburst),
                                           mshr[i].wbeat_count));
@@ -1247,7 +1242,7 @@ end
       // F-2: Write-hit byte update
      for (int m = 0; m < NO_OF_SLAVES; m++) begin
          if (wr_hit_active[m] && wr_data_valid_g[m] && cache_wready[m]) begin
-           automatic logic [$clog2(WORDS_PER_LINE)-1:0] hit_word;
+           automatic logic [WORD_OFFSET_BITS-1:0] hit_word;
            $display("[%0t] inside write hit byte update slave_port=%0d w_locked=%0b w_locked_id=%0h",$time, m, w_locked[m], w_locked_id[m]);
            hit_word = get_word_index(get_beat_addr(wr_latched_addr[m], wr_latched_step[m], wr_hit_beat[m]));
           for (int b = 0; b < (DATA_WIDTH/8); b++) begin
@@ -1271,7 +1266,7 @@ end
                s_rid[s][ID_WIDTH-1:0] == mshr[i].axi_id[ID_WIDTH-1:0]) begin // s_rid[s] == mshr[i].axi_id
             // Write word-by-word using mshr beat (read from E-4 which increments it)
             // Use current beat value before E-4 increments it this cycle
-            data_array[mshr[i].index][mshr[i].way][mshr[i].beat[$clog2(WORDS_PER_LINE)-1:0]] <= s_rdata[s];
+            data_array[mshr[i].index][mshr[i].way][mshr[i].beat[WORD_OFFSET_BITS-1:0]] <= s_rdata[s];
             $display("[REFILL_STORE] time=%0t mshr=%0d slave=%0d slave_id=%h mshr_id=%h set=%0d way=%0d beat=%0d rdata=0x%0h rlast=%0b",
                      $time, i, s,s_rid[s],mshr[i].axi_id,mshr[i].index, mshr[i].way, mshr[i].beat, s_rdata[s], s_rlast[s]);
             
@@ -1371,10 +1366,10 @@ end
         end
         WB_W: begin
           s_wvalid[sid] = 1'b1;
-          s_wdata[sid]  = data_array[idx][way][wb_beat[$clog2(WORDS_PER_LINE)-1:0]];
+          s_wdata[sid]  = data_array[idx][way][wb_beat[WORD_OFFSET_BITS-1:0]];
           s_wlast[sid]  = wb_last;
           if (wb_fwd) begin
-            automatic logic [$clog2(WORDS_PER_LINE)-1:0] word;
+            automatic logic [WORD_OFFSET_BITS-1:0] word;
             automatic logic [2:0]                        step_size;
             step_size = get_step_size(mshr[wb_mshr_id].axsize, mshr[wb_mshr_id].axburst);
             word = get_word_index(get_beat_addr(mshr[wb_mshr_id].addr, step_size, wb_beat));
@@ -1467,7 +1462,7 @@ end
     for (int i = 0; i < NUM_MSHR; i++) begin
     if (mshr[i].valid && mshr[i].done && !mshr[i].is_write) begin
     int m;
-    automatic logic [$clog2(WORDS_PER_LINE)-1:0] cur_word;
+    automatic logic [WORD_OFFSET_BITS-1:0] cur_word;
     m         = int'(mshr[i].master);
     cur_word  = get_word_index(get_beat_addr(mshr[i].addr,
                                              get_step_size(mshr[i].axsize, mshr[i].axburst),
@@ -1489,7 +1484,7 @@ end
     for (int m = 0; m < NO_OF_SLAVES; m++) begin
       // Read hit : from the cycle after the AR handshake until rlast is accepted
       if (rd_hit_active[m]) begin
-       automatic logic [$clog2(WORDS_PER_LINE)-1:0] cur_word;
+       automatic logic [WORD_OFFSET_BITS-1:0] cur_word;
        cur_word  = get_word_index(get_beat_addr(rd_hit_addr_latched[m], rd_hit_step_latched[m],
                                                 rd_beat_count[m]));   // walk the cache line
 
@@ -1562,21 +1557,31 @@ end
     end
   end
 
+  // 1 when the last byte of an INCR burst is in the line of its first byte
+  function automatic logic fits_in_line(
+    input logic [ADDRESS_WIDTH-1:0] addr,
+    input logic [7:0]               len,
+    input logic [2:0]               size
+  );
+    return (((int'(get_offset(addr)) >> size) + int'(len) + 1) << size) <= CACHE_LINE_SIZE;
+  endfunction
+
   // =========================================================================
   // UNSUPPORTED BURST
   //
   // The cache and the MSHR data buffer hold one line, so a request must be INCR
-  // and stay inside one line. Anything else is reported and not hidden.
+  // and stay inside one line. axi4_line_splitter cuts the bursts of the masters at
+  // the line boundaries. Anything else is reported and not hidden.
   // =========================================================================
   always_ff @(posedge aclk) begin
     if (aresetn) begin
       for (int m = 0; m < NO_OF_SLAVES; m++) begin
         if (cache_awvalid[m] && cache_awready[m] &&
-            (cache_awburst[m] != 2'b01 || int'(wr_word_idx[m]) + int'(cache_awlen[m]) >= WORDS_PER_LINE))
+            (cache_awburst[m] != 2'b01 || !fits_in_line(cache_awaddr[m], cache_awlen[m], cache_awsize[m])))
           $error("Write on port %0d is not an INCR burst inside one line : addr=%0h len=%0d burst=%0b",
                  m, cache_awaddr[m], cache_awlen[m], cache_awburst[m]);
         if (cache_arvalid[m] && cache_arready[m] &&
-            (cache_arburst[m] != 2'b01 || int'(rd_word_idx[m]) + int'(cache_arlen[m]) >= WORDS_PER_LINE))
+            (cache_arburst[m] != 2'b01 || !fits_in_line(cache_araddr[m], cache_arlen[m], cache_arsize[m])))
           $error("Read on port %0d is not an INCR burst inside one line : addr=%0h len=%0d burst=%0b",
                  m, cache_araddr[m], cache_arlen[m], cache_arburst[m]);
       end

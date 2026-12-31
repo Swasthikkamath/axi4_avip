@@ -1,5 +1,6 @@
 
 `include "axi4_decoder.sv"
+`include "axi4_line_splitter.sv"
 `include "axi4_cache_controller.sv"
 
 module axi_interconnect_cache #(
@@ -9,8 +10,8 @@ module axi_interconnect_cache #(
     parameter int DATA_WIDTH     = 64,
     parameter int ID_WIDTH       = 4,
     parameter int SLAVE_MEM_SIZE = 12,      // FIX 1: was missing, interconnect needs it
-    // Shared cache. The line has to hold at least 2 bus words
-    parameter int CACHE_LINE_SIZE = 4 * (DATA_WIDTH/8),
+    // Shared cache. The line size in bytes does not depend on the bus width
+    parameter int CACHE_LINE_SIZE = 64,
     parameter int NUM_SETS        = 64,
     parameter int ASSOCIATIVITY   = 4
 )(
@@ -26,6 +27,10 @@ module axi_interconnect_cache #(
     localparam int EXT_ID_WIDTH = ID_WIDTH + MASTER_BITS;
     // Attributes that are only passed on : {lock[1:0], prot[2:0], qos[3:0], region[3:0]}
     localparam int ATTR_WIDTH   = 13;
+    // Bus of the cache : as wide as the fabric, but not wider than a line. A 1024 bit beat
+    // covers two lines of 64 bytes, the cache takes it as two requests
+    localparam int CACHE_DATA_WIDTH = (DATA_WIDTH/8 > CACHE_LINE_SIZE) ? 8*CACHE_LINE_SIZE : DATA_WIDTH;
+    localparam int BUS_RATIO        = DATA_WIDTH / CACHE_DATA_WIDTH;
 
     // =========================================================
     // MASTER SIDE FLATTENING
@@ -137,6 +142,27 @@ module axi_interconnect_cache #(
     logic [1:0]                   cache_rresp   [NO_OF_SLAVES];
 
     // =========================================================
+    // LINE SPLITTER <-> CACHE : one request per cache line
+    // =========================================================
+    logic [NO_OF_SLAVES-1:0]        line_awvalid, line_wvalid, line_arvalid;
+    logic [NO_OF_SLAVES-1:0]        line_awready, line_wready, line_arready;
+    logic [NO_OF_SLAVES-1:0]        line_bvalid,  line_rvalid;
+    logic [NO_OF_SLAVES-1:0]        line_bready,  line_rready;
+    logic [NO_OF_SLAVES-1:0]        line_wlast,   line_rlast;
+
+    logic [EXT_ID_WIDTH-1:0]        line_awid    [NO_OF_SLAVES], line_arid    [NO_OF_SLAVES];
+    logic [ADDRESS_WIDTH-1:0]       line_awaddr  [NO_OF_SLAVES], line_araddr  [NO_OF_SLAVES];
+    logic [7:0]                     line_awlen   [NO_OF_SLAVES], line_arlen   [NO_OF_SLAVES];
+    logic [2:0]                     line_awsize  [NO_OF_SLAVES], line_arsize  [NO_OF_SLAVES];
+    logic [1:0]                     line_awburst [NO_OF_SLAVES], line_arburst [NO_OF_SLAVES];
+    logic [3:0]                     line_awcache [NO_OF_SLAVES], line_arcache [NO_OF_SLAVES];
+    logic [ATTR_WIDTH-1:0]          line_awattr  [NO_OF_SLAVES], line_arattr  [NO_OF_SLAVES];
+    logic [CACHE_DATA_WIDTH-1:0]     line_wdata  [NO_OF_SLAVES], line_rdata   [NO_OF_SLAVES];
+    logic [(CACHE_DATA_WIDTH/8)-1:0] line_wstrb  [NO_OF_SLAVES], line_rlanes  [NO_OF_SLAVES];
+    logic [EXT_ID_WIDTH-1:0]        line_bid     [NO_OF_SLAVES], line_rid     [NO_OF_SLAVES];
+    logic [1:0]                     line_bresp   [NO_OF_SLAVES], line_rresp   [NO_OF_SLAVES];
+
+    // =========================================================
     // FIX 3: Declare cache->slave (s_*) signals
     // (were completely absent from the original top)
     // =========================================================
@@ -154,8 +180,8 @@ module axi_interconnect_cache #(
     logic [3:0]                   s_awcache [NO_OF_SLAVES];
     logic [ATTR_WIDTH-1:0]        s_awattr  [NO_OF_SLAVES];
 
-    logic [DATA_WIDTH-1:0]        s_wdata   [NO_OF_SLAVES];
-    logic [(DATA_WIDTH/8)-1:0]    s_wstrb   [NO_OF_SLAVES];
+    logic [CACHE_DATA_WIDTH-1:0]  s_wdata   [NO_OF_SLAVES];
+    logic [(CACHE_DATA_WIDTH/8)-1:0] s_wstrb   [NO_OF_SLAVES];
 
     logic [EXT_ID_WIDTH-1:0]      s_arid    [NO_OF_SLAVES];
     logic [ADDRESS_WIDTH-1:0]     s_araddr  [NO_OF_SLAVES];
@@ -168,7 +194,7 @@ module axi_interconnect_cache #(
     logic [EXT_ID_WIDTH-1:0]      s_bid     [NO_OF_SLAVES];
     logic [1:0]                   s_bresp   [NO_OF_SLAVES];
     logic [EXT_ID_WIDTH-1:0]      s_rid     [NO_OF_SLAVES];
-    logic [DATA_WIDTH-1:0]        s_rdata   [NO_OF_SLAVES];
+    logic [CACHE_DATA_WIDTH-1:0]  s_rdata   [NO_OF_SLAVES];
     logic [1:0]                   s_rresp   [NO_OF_SLAVES];
 
     // =========================================================
@@ -278,6 +304,90 @@ module axi_interconnect_cache #(
     );
 
     // =========================================================
+    // LINE SPLITTER : a burst becomes one cache request per line
+    // =========================================================
+    axi4_line_splitter #(
+        .NO_OF_SLAVES    (NO_OF_SLAVES),
+        .ADDRESS_WIDTH   (ADDRESS_WIDTH),
+        .DATA_WIDTH      (DATA_WIDTH),
+        .CACHE_DATA_WIDTH(CACHE_DATA_WIDTH),
+        .EXT_ID_WIDTH    (EXT_ID_WIDTH),
+        .CACHE_LINE_SIZE (CACHE_LINE_SIZE),
+        .ATTR_WIDTH      (ATTR_WIDTH)
+    ) u_splitter (
+        .aclk          (aclk),
+        .aresetn       (aresetn),
+
+        // Decoder side
+        .up_awvalid    (cache_awvalid),
+        .up_awready    (cache_awready),
+        .up_awid       (cache_awid),
+        .up_awaddr     (cache_awaddr),
+        .up_awlen      (cache_awlen),
+        .up_awsize     (cache_awsize),
+        .up_awburst    (cache_awburst),
+        .up_awcache    (cache_awcache),
+        .up_awattr     (cache_awattr),
+        .up_wvalid     (cache_wvalid),
+        .up_wready     (cache_wready),
+        .up_wdata      (cache_wdata),
+        .up_wstrb      (cache_wstrb),
+        .up_bvalid     (cache_bvalid),
+        .up_bready     (cache_bready),
+        .up_bid        (cache_bid),
+        .up_bresp      (cache_bresp),
+        .up_arvalid    (cache_arvalid),
+        .up_arready    (cache_arready),
+        .up_arid       (cache_arid),
+        .up_araddr     (cache_araddr),
+        .up_arlen      (cache_arlen),
+        .up_arsize     (cache_arsize),
+        .up_arburst    (cache_arburst),
+        .up_arcache    (cache_arcache),
+        .up_arattr     (cache_arattr),
+        .up_rvalid     (cache_rvalid),
+        .up_rready     (cache_rready),
+        .up_rid        (cache_rrid),
+        .up_rdata      (cache_rdata),
+        .up_rlanes     (cache_rlanes),
+        .up_rresp      (cache_rresp),
+        .up_rlast      (cache_rlast),
+
+        // Cache side
+        .line_awvalid  (line_awvalid),
+        .line_awready  (line_awready),
+        .line_awid     (line_awid),
+        .line_awaddr   (line_awaddr),
+        .line_awlen    (line_awlen),
+        .line_awsize   (line_awsize),
+        .line_awburst  (line_awburst),
+        .line_awcache  (line_awcache),
+        .line_awattr   (line_awattr),
+        .line_wvalid   (line_wvalid),
+        .line_wready   (line_wready),
+        .line_wdata    (line_wdata),
+        .line_wstrb    (line_wstrb),
+        .line_wlast    (line_wlast),
+        .line_bvalid   (line_bvalid),
+        .line_bready   (line_bready),
+        .line_bresp    (line_bresp),
+        .line_arvalid  (line_arvalid),
+        .line_arready  (line_arready),
+        .line_arid     (line_arid),
+        .line_araddr   (line_araddr),
+        .line_arlen    (line_arlen),
+        .line_arsize   (line_arsize),
+        .line_arburst  (line_arburst),
+        .line_arcache  (line_arcache),
+        .line_arattr   (line_arattr),
+        .line_rvalid   (line_rvalid),
+        .line_rready   (line_rready),
+        .line_rdata    (line_rdata),
+        .line_rlanes   (line_rlanes),
+        .line_rresp    (line_rresp)
+    );
+
+    // =========================================================
     // FIX 5: CACHE CONTROLLER — explicit port map
     // (wires both the interconnect-side cache_* ports AND the
     //  slave-side s_* ports; fixes MASTER_BITS being a parameter
@@ -286,7 +396,7 @@ module axi_interconnect_cache #(
     axi_cache_controller #(
         .NO_OF_SLAVES  (NO_OF_SLAVES),
         .ADDRESS_WIDTH (ADDRESS_WIDTH),
-        .DATA_WIDTH    (DATA_WIDTH),
+        .DATA_WIDTH    (CACHE_DATA_WIDTH),
         .ID_WIDTH      (ID_WIDTH),
         .MASTER_BITS   (MASTER_BITS),       // FIX: drive from localparam, not default
         .EXT_ID_WIDTH  (EXT_ID_WIDTH),
@@ -298,50 +408,50 @@ module axi_interconnect_cache #(
         .aclk           (aclk),
         .aresetn        (aresetn),
 
-        // --- Interconnect-facing (upstream) ports ---
+        // --- Splitter-facing (upstream) ports ---
         // AW from interconnect
-        .cache_awvalid  (cache_awvalid),
-        .cache_awready  (cache_awready),
-        .cache_awid     (cache_awid),
-        .cache_awaddr   (cache_awaddr),
-        .cache_awlen    (cache_awlen),
-        .cache_awsize   (cache_awsize),
-        .cache_awburst  (cache_awburst),
-        .cache_awcache  (cache_awcache),
-        .cache_awattr   (cache_awattr),
+        .cache_awvalid  (line_awvalid),
+        .cache_awready  (line_awready),
+        .cache_awid     (line_awid),
+        .cache_awaddr   (line_awaddr),
+        .cache_awlen    (line_awlen),
+        .cache_awsize   (line_awsize),
+        .cache_awburst  (line_awburst),
+        .cache_awcache  (line_awcache),
+        .cache_awattr   (line_awattr),
 
         // W from interconnect
-        .cache_wvalid   (cache_wvalid),
-        .cache_wready   (cache_wready),
-        .cache_wdata    (cache_wdata),
-        .cache_wstrb    (cache_wstrb),
-        .cache_wlast    (cache_wlast),
+        .cache_wvalid   (line_wvalid),
+        .cache_wready   (line_wready),
+        .cache_wdata    (line_wdata),
+        .cache_wstrb    (line_wstrb),
+        .cache_wlast    (line_wlast),
 
         // B to interconnect
-        .cache_bvalid   (cache_bvalid),
-        .cache_bready   (cache_bready),
-        .cache_bid      (cache_bid),
-        .cache_bresp    (cache_bresp),
+        .cache_bvalid   (line_bvalid),
+        .cache_bready   (line_bready),
+        .cache_bid      (line_bid),
+        .cache_bresp    (line_bresp),
 
         // AR from interconnect
-        .cache_arvalid  (cache_arvalid),
-        .cache_arready  (cache_arready),
-        .cache_arid     (cache_arid),
-        .cache_araddr   (cache_araddr),
-        .cache_arlen    (cache_arlen),
-        .cache_arsize   (cache_arsize),
-        .cache_arburst  (cache_arburst),
-        .cache_arcache  (cache_arcache),
-        .cache_arattr   (cache_arattr),
+        .cache_arvalid  (line_arvalid),
+        .cache_arready  (line_arready),
+        .cache_arid     (line_arid),
+        .cache_araddr   (line_araddr),
+        .cache_arlen    (line_arlen),
+        .cache_arsize   (line_arsize),
+        .cache_arburst  (line_arburst),
+        .cache_arcache  (line_arcache),
+        .cache_arattr   (line_arattr),
 
         // R to interconnect
-        .cache_rvalid   (cache_rvalid),
-        .cache_rready   (cache_rready),
-        .cache_rdata    (cache_rdata),
-        .cache_rlanes   (cache_rlanes),
-        .cache_rid      (cache_rrid),
-        .cache_rresp    (cache_rresp),
-        .cache_rlast    (cache_rlast),
+        .cache_rvalid   (line_rvalid),
+        .cache_rready   (line_rready),
+        .cache_rdata    (line_rdata),
+        .cache_rlanes   (line_rlanes),
+        .cache_rid      (line_rid),
+        .cache_rresp    (line_rresp),
+        .cache_rlast    (line_rlast),
 
         // --- Slave-facing (downstream) ports ---
         // AW to slave
@@ -411,8 +521,6 @@ module axi_interconnect_cache #(
         // W channel (cache -> slave)
         assign slave_if[s].wvalid  = s_wvalid[s];
         assign s_wready[s]         = slave_if[s].wready;
-        assign slave_if[s].wdata   = s_wdata[s];
-        assign slave_if[s].wstrb   = s_wstrb[s];
         assign slave_if[s].wlast   = s_wlast[s];
 
         // B channel (slave -> cache)
@@ -437,9 +545,32 @@ module axi_interconnect_cache #(
         assign s_rvalid[s]         = slave_if[s].rvalid;
         assign slave_if[s].rready  = s_rready[s];
         assign s_rid[s]            = slave_if[s].rid;
-        assign s_rdata[s]          = slave_if[s].rdata;
         assign s_rresp[s]          = slave_if[s].rresp;
         assign s_rlast[s]          = slave_if[s].rlast;
+
+        // Data. A request of the cache stays inside one line, so on a wider bus it uses
+        // the same part of the lanes from its first to its last beat
+        if (BUS_RATIO == 1) begin : G_SAME_WIDTH
+          assign slave_if[s].wdata = s_wdata[s];
+          assign slave_if[s].wstrb = s_wstrb[s];
+          assign s_rdata[s]        = slave_if[s].rdata;
+        end else begin : G_WIDER_BUS
+          logic [$clog2(DATA_WIDTH/8)-1:0] w_first_lane, r_first_lane;
+          always_ff @(posedge aclk or negedge aresetn) begin
+            if (!aresetn) begin
+              w_first_lane <= '0;
+              r_first_lane <= '0;
+            end else begin
+              if (s_awvalid[s] && s_awready[s])
+                w_first_lane <= (s_awaddr[s] % (DATA_WIDTH/8)) / CACHE_LINE_SIZE * CACHE_LINE_SIZE;
+              if (s_arvalid[s] && s_arready[s])
+                r_first_lane <= (s_araddr[s] % (DATA_WIDTH/8)) / CACHE_LINE_SIZE * CACHE_LINE_SIZE;
+            end
+          end
+          assign slave_if[s].wdata = {BUS_RATIO{s_wdata[s]}};
+          assign slave_if[s].wstrb = (DATA_WIDTH/8)'(s_wstrb[s]) << w_first_lane;
+          assign s_rdata[s]        = slave_if[s].rdata[8*int'(r_first_lane) +: CACHE_DATA_WIDTH];
+        end
 
       end
     endgenerate
