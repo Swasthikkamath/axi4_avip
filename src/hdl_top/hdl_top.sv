@@ -91,13 +91,6 @@ module hdl_top;
     .slave_if (slave_if)
   );
 
-  // Arbitration and line request view for the fabric scoreboard, observation only
-  axi4_fabric_arb_if arb_if (.aclk(aclk), .aresetn(aresetn));
-
-  initial begin
-    uvm_config_db#(virtual axi4_fabric_arb_if)::set(null, "*", "axi4_fabric_arb_if", arb_if);
-  end
-
   genvar i;
   generate
     for (i=0; i<NO_OF_MASTERS; i++) begin : MASTER_BFM
@@ -105,12 +98,6 @@ module hdl_top;
       // Not driven by the fabric
       assign master_if[i].buser = '0;
       assign master_if[i].ruser = '0;
-      assign arb_if.awvalid[i] = axi_interconnect.m_awvalid[i];
-      assign arb_if.awaddr[i]  = axi_interconnect.m_awaddr[i];
-      assign arb_if.awqos[i]   = axi_interconnect.m_awqos[i];
-      assign arb_if.arvalid[i] = axi_interconnect.m_arvalid[i];
-      assign arb_if.araddr[i]  = axi_interconnect.m_araddr[i];
-      assign arb_if.arqos[i]   = axi_interconnect.m_arqos[i];
     end
     for (i=0; i<NO_OF_SLAVES; i++) begin : SLAVE_BFM
       axi4_slave_agent_bfm #(.SLAVE_ID(i)) axi4_slave_agent_bfm_h(slave_if[i]);
@@ -118,35 +105,6 @@ module hdl_top;
       assign slave_if[i].awuser   = '0;
       assign slave_if[i].wuser    = '0;
       assign slave_if[i].aruser   = '0;
-      assign arb_if.wr_grant_valid[i]  = (axi_interconnect.u_ic.wr_active_master[i] != -1);
-      assign arb_if.wr_grant_master[i] = axi_interconnect.u_ic.wr_active_master[i];
-      assign arb_if.rd_grant_valid[i]  = (axi_interconnect.u_ic.rd_active_master[i] != -1);
-      assign arb_if.rd_grant_master[i] = axi_interconnect.u_ic.rd_active_master[i];
-      // Line requests, between the line splitter and the cache
-      assign arb_if.line_aw[i]      = axi_interconnect.line_awvalid[i] && axi_interconnect.line_awready[i];
-      assign arb_if.line_w[i]       = axi_interconnect.line_wvalid[i] && axi_interconnect.line_wready[i];
-      assign arb_if.line_b[i]       = axi_interconnect.line_bvalid[i] && axi_interconnect.line_bready[i];
-      assign arb_if.line_ar[i]      = axi_interconnect.line_arvalid[i] && axi_interconnect.line_arready[i];
-      assign arb_if.line_r[i]       = axi_interconnect.line_rvalid[i] && axi_interconnect.line_rready[i];
-      assign arb_if.line_aw_hit[i]  = axi_interconnect.u_cache.wr_cache_hit[i];
-      assign arb_if.line_ar_hit[i]  = axi_interconnect.u_cache.rd_cache_hit[i];
-      assign arb_if.line_awid[i]    = axi_interconnect.line_awid[i];
-      assign arb_if.line_awaddr[i]  = axi_interconnect.line_awaddr[i];
-      assign arb_if.line_awlen[i]   = axi_interconnect.line_awlen[i];
-      assign arb_if.line_awsize[i]  = axi_interconnect.line_awsize[i];
-      assign arb_if.line_wlast[i]   = axi_interconnect.line_wlast[i];
-      assign arb_if.line_wdata[i]   = axi_interconnect.line_wdata[i];
-      assign arb_if.line_wstrb[i]   = axi_interconnect.line_wstrb[i];
-      assign arb_if.line_bid[i]     = axi_interconnect.line_bid[i];
-      assign arb_if.line_bresp[i]   = axi_interconnect.line_bresp[i];
-      assign arb_if.line_arid[i]    = axi_interconnect.line_arid[i];
-      assign arb_if.line_araddr[i]  = axi_interconnect.line_araddr[i];
-      assign arb_if.line_arlen[i]   = axi_interconnect.line_arlen[i];
-      assign arb_if.line_arsize[i]  = axi_interconnect.line_arsize[i];
-      assign arb_if.line_rlast[i]   = axi_interconnect.line_rlast[i];
-      assign arb_if.line_rid[i]     = axi_interconnect.line_rid[i];
-      assign arb_if.line_rdata[i]   = axi_interconnect.line_rdata[i];
-      assign arb_if.line_rresp[i]   = axi_interconnect.line_rresp[i];
     end
   endgenerate
 `else
