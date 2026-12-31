@@ -10,6 +10,12 @@ class axi4_master_tx extends uvm_sequence_item;
   
   `uvm_object_utils(axi4_master_tx)
 
+`ifdef AXI_MODE_b2b
+  //Variable : addr_valid_time
+  //Set by the monitor, time at which awvalid or arvalid was first seen for this address
+  time addr_valid_time;
+`endif
+
   axi4_master_agent_config axi4_master_agent_cfg_h; 
   
   //-------------------------------------------------------
@@ -559,6 +565,9 @@ function void axi4_master_tx::do_copy(uvm_object rhs);
   //OTHERS
   tx_type       = axi4_master_tx_copy_obj.tx_type;
   transfer_type = axi4_master_tx_copy_obj.transfer_type;
+`ifdef AXI_MODE_b2b
+  addr_valid_time = axi4_master_tx_copy_obj.addr_valid_time;
+`endif
 endfunction : do_copy
 
 //--------------------------------------------------------------------------------------------

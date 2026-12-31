@@ -387,6 +387,10 @@ package axi4_globals_pkg;
     int       wait_count_write_response_channel;
     int       outstanding_write_tx;
     int       no_of_wait_states;
+`ifdef AXI_MODE_b2b
+    // Time at which the address valid was first seen, for the arbitration check
+    time      addr_valid_time;
+`endif
   } axi4_write_transfer_char_s; 
 
   //Struct: axi4_r_transfer_char_s
@@ -416,6 +420,10 @@ package axi4_globals_pkg;
     int                               wait_count_read_data_channel;
     int                               outstanding_read_tx;
     int                               no_of_wait_states;
+`ifdef AXI_MODE_b2b
+    // Time at which the address valid was first seen, for the arbitration check
+    time      addr_valid_time;
+`endif
   } axi4_read_transfer_char_s;
 
   //Struct: axi4_cfg_char_s

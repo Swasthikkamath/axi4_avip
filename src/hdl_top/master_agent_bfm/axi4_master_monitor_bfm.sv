@@ -18,6 +18,9 @@ interface axi4_master_monitor_bfm(input bit aclk, input bit aresetn,
                                  input  [1:0]awlock,
                                  input  [3:0]awcache,
                                  input  [2:0]awprot,
+`ifdef AXI_MODE_b2b
+                                 input  [3:0]awqos,
+`endif
                                  input  awvalid,
                                  input  awready,
 
@@ -83,6 +86,9 @@ interface axi4_master_monitor_bfm(input bit aclk, input bit aresetn,
    input awid ,awaddr, awlen,awsize,awburst,awlock,awcache,awprot,awvalid,awready,wdata,wstrb,wlast,wuser,wvalid,
     wready,bid,bresp,buser,bvalid,bready,arid,araddr,arlen,arsize,arburst,arlock,arcache,arprot,arqos,arregion,
     aruser,arvalid,arready,rid,rdata,rresp,rlast,ruser,rvalid,rready;
+`ifdef AXI_MODE_b2b
+   input awqos;
+`endif
   endclocking 
    
   //-------------------------------------------------------
@@ -102,9 +108,20 @@ interface axi4_master_monitor_bfm(input bit aclk, input bit aresetn,
   //-------------------------------------------------------
   task axi4_write_address_sampling(output axi4_write_transfer_char_s req ,input axi4_transfer_cfg_s cfg);
 
+`ifdef AXI_MODE_b2b
+    req.addr_valid_time = 0;
+`endif
     @(masterMonCb);
+`ifdef AXI_MODE_b2b
+    if(req.addr_valid_time == 0 && masterMonCb.awvalid === 1)
+      req.addr_valid_time = $time;
+`endif
     while(masterMonCb.awvalid!==1 || masterMonCb.awready!==1)begin
       @(masterMonCb);
+`ifdef AXI_MODE_b2b
+      if(req.addr_valid_time == 0 && masterMonCb.awvalid === 1)
+        req.addr_valid_time = $time;
+`endif
       `uvm_info("FROM MASTER MON BFM",$sformatf("Inside while loop......"),UVM_HIGH)
     end    
     `uvm_info("FROM MASTER MON BFM",$sformatf("after while loop ......."),UVM_HIGH)
@@ -117,6 +134,9 @@ interface axi4_master_monitor_bfm(input bit aclk, input bit aresetn,
     req.awlock  = masterMonCb.awlock;
     req.awcache = masterMonCb.awcache;
     req.awprot  = masterMonCb.awprot;
+`ifdef AXI_MODE_b2b
+    req.awqos   = masterMonCb.awqos;
+`endif
     `uvm_info("FROM MASTER MON BFM",$sformatf("datapacket =%p",req),UVM_FULL)
   endtask
   
@@ -166,8 +186,15 @@ interface axi4_master_monitor_bfm(input bit aclk, input bit aresetn,
   //-------------------------------------------------------
   task axi4_read_address_sampling(output axi4_read_transfer_char_s req ,input axi4_transfer_cfg_s cfg);
 
+`ifdef AXI_MODE_b2b
+    req.addr_valid_time = 0;
+`endif
     do begin
       @(masterMonCb);
+`ifdef AXI_MODE_b2b
+      if(req.addr_valid_time == 0 && masterMonCb.arvalid === 1)
+        req.addr_valid_time = $time;
+`endif
     end while((masterMonCb.arvalid!==1 || masterMonCb.arready!==1));
 
     req.arid    = masterMonCb.arid;

@@ -222,6 +222,10 @@ function void axi4_master_seq_item_converter::to_write_class( input axi4_write_t
   output_conv_h.awqos = input_conv_h.awqos;
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting awqos =  %0h",output_conv_h.awqos),UVM_FULL);
 
+`ifdef AXI_MODE_b2b
+  output_conv_h.addr_valid_time = input_conv_h.addr_valid_time;
+`endif
+
   output_conv_h.wait_count_write_address_channel = input_conv_h.wait_count_write_address_channel;
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting wait_count_write_address_channel =  %0h",output_conv_h.wait_count_write_address_channel),UVM_FULL);
 
@@ -300,6 +304,10 @@ function void axi4_master_seq_item_converter::to_read_class( input axi4_read_tra
 
   $cast(output_conv_h.arprot,input_conv_h.arprot);
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting arprot =  %b",output_conv_h.arprot),UVM_FULL);
+
+`ifdef AXI_MODE_b2b
+  output_conv_h.addr_valid_time = input_conv_h.addr_valid_time;
+`endif
 
   output_conv_h.wait_count_read_address_channel = input_conv_h.wait_count_read_address_channel;
   `uvm_info("axi4_master_seq_item_conv_class",$sformatf("After converting wait_count_read_address_channel =  %0h",output_conv_h.wait_count_read_address_channel),UVM_FULL);

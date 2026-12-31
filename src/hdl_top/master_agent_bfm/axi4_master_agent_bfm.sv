@@ -75,6 +75,9 @@ axi4_master_driver_bfm axi4_master_drv_bfm_h (.aclk(intf.aclk),
                                                  .awlock(intf.awlock),
                                                  .awcache(intf.awcache),
                                                  .awprot(intf.awprot),
+`ifdef AXI_MODE_b2b
+                                                 .awqos(intf.awqos),
+`endif
                                                  .awvalid(intf.awvalid),
                                                  .awready(intf.awready),
                                                  .wdata(intf.wdata),
