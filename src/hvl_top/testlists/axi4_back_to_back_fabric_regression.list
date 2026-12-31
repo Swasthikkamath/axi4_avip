@@ -1,6 +1,9 @@
 # Regression list : back to back tests supported by the interconnect fabric
-# N masters to M slaves, any bus width from 32 to 1024 bits, INCR bursts inside one cache
-# line (4 bus words)
+# N masters to M slaves, any bus width from 32 to 1024 bits, INCR bursts. A cache line is
+# 64 bytes at every width
+
+# Hit and miss of every line of a request, with known expected results
+axi4_back_to_back_line_check_test
 
 axi4_back_to_back_write_test
 axi4_back_to_back_read_test

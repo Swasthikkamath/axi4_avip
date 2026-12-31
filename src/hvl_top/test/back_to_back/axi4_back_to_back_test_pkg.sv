@@ -92,6 +92,7 @@ package axi4_back_to_back_test_pkg;
   `include "axi4_back_to_back_outstanding_256b_write_read_test.sv"
   `include "axi4_back_to_back_outstanding_512b_write_read_test.sv"
   `include "axi4_back_to_back_outstanding_1024b_write_read_test.sv"
+  `include "axi4_back_to_back_line_check_test.sv"
   `include "axi4_back_to_back_non_outstanding_128b_fixed_burst_write_read_test.sv"
   `include "axi4_back_to_back_non_outstanding_256b_fixed_burst_write_read_test.sv"
   `include "axi4_back_to_back_non_outstanding_512b_fixed_burst_write_read_test.sv"

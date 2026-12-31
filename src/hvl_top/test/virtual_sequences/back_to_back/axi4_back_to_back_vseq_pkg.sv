@@ -28,6 +28,7 @@ package axi4_back_to_back_vseq_pkg;
   `include "axi4_virtual_back_to_back_write_seq.sv"
   `include "axi4_virtual_back_to_back_read_seq.sv"
   `include "axi4_virtual_back_to_back_write_read_seq.sv"
+  `include "axi4_virtual_back_to_back_line_check_seq.sv"
 
 endpackage : axi4_back_to_back_vseq_pkg
 
