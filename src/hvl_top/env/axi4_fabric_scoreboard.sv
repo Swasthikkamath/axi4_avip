@@ -288,6 +288,8 @@ typedef struct {
     bit [1:0]                             rresp;
   } scb_line_event_s;
 
+  int routes_checked;             // slave requests that were on the right slave
+  int route_errors;
   int line_lookups_checked;       // line requests that were compared
   int line_multi_bursts;          // bursts that needed more than one line
 
@@ -554,6 +556,11 @@ typedef struct {
   extern virtual task line_read_request(int s_idx, scb_line_event_s ev);
   extern virtual task line_read_data(int s_idx, scb_line_event_s ev);
 
+  // Routing, from the packets of the master and slave monitors only
+  extern virtual function void check_route(string channel, int s_idx, bit [ADDRESS_WIDTH-1:0] addr, int ext_id);
+  extern virtual function void check_read_origin(int s_idx, bit [ADDRESS_WIDTH-1:0] addr, int ext_id);
+  extern virtual function bit burst_needs_line(axi4_fabric_burst burst, bit is_write, int s_idx, bit [ADDRESS_WIDTH-1:0] addr);
+
   // Arbitration checking
   extern virtual task monitor_arbitration();
   extern virtual function int expected_grant(int slave_id, int last_granted,
@@ -692,6 +699,7 @@ endfunction
 
 function void axi4_scoreboard::report_phase(uvm_phase phase);
   super.report_phase(phase);
+  `uvm_info("ROUTE_SUMMARY", $sformatf("Requests on the right slave=%0d, routing errors=%0d", routes_checked, route_errors), UVM_NONE)
   `uvm_info("LINE_SUMMARY",
     $sformatf("Cache line lookups checked=%0d, bursts over more than one line=%0d | read hit=%0d miss=%0d | write hit=%0d miss=%0d | write backs=%0d",
               line_lookups_checked, line_multi_bursts, l3_total_read_hits, l3_total_read_misses,
@@ -2417,6 +2425,61 @@ task axi4_scoreboard::line_read_data(int s_idx, scb_line_event_s ev);
 endtask : line_read_data
 
 //=============================================================================
+// Function: check_route
+// The slave monitor that saw the request has to be the one of the slave that owns the
+// address. Uses only the packet of that monitor and the address map
+//=============================================================================
+function void axi4_scoreboard::check_route(string channel, int s_idx, bit [ADDRESS_WIDTH-1:0] addr, int ext_id);
+  int expected_slave = get_slave_index(addr);
+  if(expected_slave == s_idx)
+    routes_checked++;
+  else begin
+    route_errors++;
+    `uvm_error("WRONG_SLAVE",
+      $sformatf("%s of M[%0d] ADDR=0x%0h belongs to S[%0d] but was received by S[%0d]",
+                channel, ext_id >> ID_WIDTH, addr, expected_slave, s_idx))
+  end
+endfunction : check_route
+
+//=============================================================================
+// Function: burst_needs_line
+// 1 when the burst goes to this slave and touches the cache line of the address
+//=============================================================================
+function bit axi4_scoreboard::burst_needs_line(axi4_fabric_burst burst, bit is_write, int s_idx, bit [ADDRESS_WIDTH-1:0] addr);
+  longint first_addr, end_addr, line_addr;
+  int     size, len;
+  first_addr = is_write ? longint'(burst.tx.awaddr) : longint'(burst.tx.araddr);
+  size       = is_write ? int'(burst.tx.awsize)     : int'(burst.tx.arsize);
+  len        = is_write ? int'(burst.tx.awlen)      : int'(burst.tx.arlen);
+  end_addr   = ((first_addr >> size) + len + 1) << size;
+  line_addr  = longint'(get_line_base_addr(addr));
+  return burst.slave == s_idx && first_addr < line_addr + L3_CACHE_LINE_SIZE_BYTES && end_addr > line_addr;
+endfunction : burst_needs_line
+
+//=============================================================================
+// Function: check_read_origin
+// A read at a slave is a read of a master, or the refill of a write of a master. The master
+// in its ID must have sent such a request for this slave and line, and still wait for it
+//=============================================================================
+function void axi4_scoreboard::check_read_origin(int s_idx, bit [ADDRESS_WIDTH-1:0] addr, int ext_id);
+  int m  = ext_id >> ID_WIDTH;
+  int id = ext_id & ((1 << ID_WIDTH) - 1);
+  bit found;
+  if(rd_resp_order.exists(m) && rd_resp_order[m].exists(id))
+    foreach(rd_resp_order[m][id][i])
+      if(burst_needs_line(rd_resp_order[m][id][i], 0, s_idx, addr)) found = 1;
+  if(wr_resp_order.exists(m) && wr_resp_order[m].exists(id))
+    foreach(wr_resp_order[m][id][i])
+      if(burst_needs_line(wr_resp_order[m][id][i], 1, s_idx, addr)) found = 1;
+  if(!found) begin
+    route_errors++;
+    `uvm_error("NO_MASTER_REQUEST",
+      $sformatf("S[%0d] received a read ADDR=0x%0h with the ID of M[%0d] ID=0x%0h, but this master has no open request for this slave and line",
+                s_idx, addr, m, id))
+  end
+endfunction : check_read_origin
+
+//=============================================================================
 // Task: monitor_arbitration
 // A grant is visible one clock after the arbiter took the decision, so it is
 // checked against the requests sampled at the previous clock.
@@ -2700,6 +2763,7 @@ foreach(axi4_slave_write_address_analysis_fifo[i]) begin
       //=================================================================
       axi4_slave_write_address_analysis_fifo[s_idx].get(s_write_addr_tx);
       axi4_slave_tx_awaddr_count[s_idx]++;
+      check_route("Write", s_idx, s_write_addr_tx.awaddr, int'(s_write_addr_tx.awid));
 
       `uvm_info("SCB_SLV_WR_ADDR",$sformatf("S[%0d] AWID=0x%0h AWADDR=0x%0h AWLEN=%0d",s_idx,s_write_addr_tx.awid,s_write_addr_tx.awaddr,s_write_addr_tx.awlen),UVM_MEDIUM)
 
@@ -3145,6 +3209,8 @@ end
 
       axi4_slave_read_address_analysis_fifo[s_idx].get(s_read_addr_tx);
       axi4_slave_tx_araddr_count[s_idx]++;
+      check_route("Read", s_idx, s_read_addr_tx.araddr, int'(s_read_addr_tx.arid));
+      check_read_origin(s_idx, s_read_addr_tx.araddr, int'(s_read_addr_tx.arid));
 
       `uvm_info("SLV_RD_ADDR",
                $sformatf("S[%0d] ARID=0x%0h ARADDR=0x%0h ARLEN=%0d",
