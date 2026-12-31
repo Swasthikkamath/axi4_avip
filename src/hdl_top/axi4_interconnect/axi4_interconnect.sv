@@ -8,7 +8,11 @@ module axi_interconnect_cache #(
     parameter int ADDRESS_WIDTH  = 32,
     parameter int DATA_WIDTH     = 64,
     parameter int ID_WIDTH       = 4,
-    parameter int SLAVE_MEM_SIZE = 12       // FIX 1: was missing, interconnect needs it
+    parameter int SLAVE_MEM_SIZE = 12,      // FIX 1: was missing, interconnect needs it
+    // Shared cache. The line has to hold at least 2 bus words
+    parameter int CACHE_LINE_SIZE = 4 * (DATA_WIDTH/8),
+    parameter int NUM_SETS        = 64,
+    parameter int ASSOCIATIVITY   = 4
 )(
     input  logic aclk,
     input  logic aresetn,
@@ -286,7 +290,10 @@ module axi_interconnect_cache #(
         .ID_WIDTH      (ID_WIDTH),
         .MASTER_BITS   (MASTER_BITS),       // FIX: drive from localparam, not default
         .EXT_ID_WIDTH  (EXT_ID_WIDTH),
-        .SLAVE_MEM_SIZE(SLAVE_MEM_SIZE)
+        .SLAVE_MEM_SIZE(SLAVE_MEM_SIZE),
+        .CACHE_LINE_SIZE(CACHE_LINE_SIZE),
+        .NUM_SETS      (NUM_SETS),
+        .ASSOCIATIVITY (ASSOCIATIVITY)
     ) u_cache (
         .aclk           (aclk),
         .aresetn        (aresetn),

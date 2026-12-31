@@ -103,7 +103,7 @@ endfunction: setup_axi4_env_cfg
 function void axi4_base_test::setup_axi4_master_agent_cfg();
   // Distance between the start addresses of two slaves
 `ifdef AXI_MODE_b2b
-  // The fabric decodes slave s as [s*4096 : s*4096+4095], without a gap
+  // The fabric decodes slave s as [s*stride : s*stride+stride-1], without a gap
   int slave_stride = 2**SLAVE_MEMORY_SIZE;
 `else
   int slave_stride = 2**SLAVE_MEMORY_SIZE + SLAVE_MEMORY_GAP - 1;

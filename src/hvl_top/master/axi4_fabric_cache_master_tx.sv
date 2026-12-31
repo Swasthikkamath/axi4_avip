@@ -8,7 +8,7 @@
 // The addresses stay in 4 cache sets, so that requests meet on the same lines. This gives
 // hits, and forwarded requests that find a clean or a dirty copy in the cache.
 // With 2 or more slaves a set is also asked for more lines than it has ways, which gives
-// evictions. The 4 KB of one slave fit in the cache, so one slave has no evictions.
+// evictions. The memory of one slave fits in the cache, so one slave has no evictions.
 //--------------------------------------------------------------------------------------------
 class axi4_fabric_cache_master_tx extends axi4_fabric_master_tx;
   `uvm_object_utils(axi4_fabric_cache_master_tx)
@@ -30,9 +30,9 @@ class axi4_fabric_cache_master_tx extends axi4_fabric_master_tx;
   }
 
   //Constraint : aw_cache_set_c, ar_cache_set_c
-  //Address bits 9 to 4 select the set
-  constraint aw_cache_set_c {awaddr[9:6] == 0;}
-  constraint ar_cache_set_c {araddr[9:6] == 0;}
+  //The 6 address bits above the line offset select the set, the upper 4 stay 0
+  constraint aw_cache_set_c {awaddr[FABRIC_CACHE_OFFSET_BITS+2 +: 4] == 0;}
+  constraint ar_cache_set_c {araddr[FABRIC_CACHE_OFFSET_BITS+2 +: 4] == 0;}
 
   //-------------------------------------------------------
   // Externally defined Tasks and Functions

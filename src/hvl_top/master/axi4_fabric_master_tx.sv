@@ -5,8 +5,9 @@
 // Class: axi4_fabric_master_tx
 // Master transaction limited to what the interconnect fabric supports. Replaces
 // axi4_master_tx through a factory override in b2b mode.
-//  - the address reaches every slave window : [0 : NO_OF_SLAVES*4096-1]
-//  - 32 bit aligned beats, and a burst stays inside one 16 byte cache line
+//  - the address reaches every slave window : [0 : NO_OF_SLAVES*2**SLAVE_MEMORY_SIZE-1]
+//  - the size is at most the bus width, the address is aligned to the size and a burst
+//    stays inside one cache line, which is 4 bus words
 //  - write back, read and write allocate attributes. axi4_fabric_cache_master_tx drives
 //    the other AxCACHE values
 // The id is limited to the local id by awid_c0 and arid_c0 of axi4_master_tx.
@@ -23,12 +24,24 @@ class axi4_fabric_master_tx extends axi4_master_tx;
   constraint araddr_c0 {araddr < NO_OF_SLAVES*(2**SLAVE_MEMORY_SIZE);}
 
   //Constraint : aw_cache_line_c
-  //4 byte aligned, and the last beat is in the same cache line as the first
-  constraint aw_cache_line_c {awaddr[1:0] == 0; int'(awaddr[3:2]) + int'(awlen) <= 3;}
+  //Aligned to the size, and the last byte is in the same cache line as the first
+  constraint aw_cache_line_c {
+    int'(awsize) <= $clog2(STROBE_WIDTH);
+    (awaddr & ((32'd1 << awsize) - 1)) == 0;
+    int'(awaddr[FABRIC_CACHE_OFFSET_BITS-1:0]) + ((int'(awlen) + 1) << awsize) <= FABRIC_CACHE_LINE_BYTES;
+    //FIXED and WRAP are not supported by the fabric, it steps one word per beat for them
+    (awburst != WRITE_INCR) -> (int'(awaddr[FABRIC_CACHE_OFFSET_BITS-1 -: 2]) + int'(awlen) <= 3);
+  }
 
   //Constraint : ar_cache_line_c
-  //4 byte aligned, and the last beat is in the same cache line as the first
-  constraint ar_cache_line_c {araddr[1:0] == 0; int'(araddr[3:2]) + int'(arlen) <= 3;}
+  //Aligned to the size, and the last byte is in the same cache line as the first
+  constraint ar_cache_line_c {
+    int'(arsize) <= $clog2(STROBE_WIDTH);
+    (araddr & ((32'd1 << arsize) - 1)) == 0;
+    int'(araddr[FABRIC_CACHE_OFFSET_BITS-1:0]) + ((int'(arlen) + 1) << arsize) <= FABRIC_CACHE_LINE_BYTES;
+    //FIXED and WRAP are not supported by the fabric, it steps one word per beat for them
+    (arburst != READ_INCR) -> (int'(araddr[FABRIC_CACHE_OFFSET_BITS-1 -: 2]) + int'(arlen) <= 3);
+  }
 
   //Constraint : cache_attribute_c
   constraint cache_attribute_c {awcache == WRITE_BACK_ALLOCATE; arcache == READ_BACK_ALLOCATE;}

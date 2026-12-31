@@ -75,16 +75,35 @@ package axi4_globals_pkg;
 
   //Parameter: DATA_WIDTH
   //Used to set the data width
-  //The fabric cache line is 16 bytes, so b2b mode uses a 32 bit bus
+  //  b2b : 32 by default, 32 to 1024 bits are supported. Override without editing this
+  //        file: make compile MODE=b2b args=+B2B_DATA_WIDTH=1024
 `ifdef AXI_MODE_b2b
-  parameter int DATA_WIDTH = 32;
+  `ifndef B2B_DATA_WIDTH
+    `define B2B_DATA_WIDTH 32
+  `endif
+  parameter int DATA_WIDTH = `B2B_DATA_WIDTH;
 `else
   parameter int DATA_WIDTH =512;
 `endif
 
   //Parameter: SLAVE_MEMORY_SIZE
-  //Sets the memory size of the slave in KB
+  //Sets the memory size of the slave, 2**SLAVE_MEMORY_SIZE bytes
+  //  b2b : grows with the bus, 4 KB at 32 bits up to 128 KB at 1024 bits, so a slave
+  //        always holds 256 cache lines
+`ifdef AXI_MODE_b2b
+  parameter int SLAVE_MEMORY_SIZE = 12 + $clog2(DATA_WIDTH/32);
+`else
   parameter int SLAVE_MEMORY_SIZE = 12;
+`endif
+
+  //Parameters: FABRIC_CACHE_*
+  //Shape of the shared cache in the fabric, used by the RTL, by the scoreboard and by the
+  //fabric transactions. A line is 4 bus words at every width : 16 bytes at 32 bits, 512
+  //bytes at 1024 bits
+  parameter int FABRIC_CACHE_LINE_BYTES  = 4 * (DATA_WIDTH/8);
+  parameter int FABRIC_CACHE_OFFSET_BITS = $clog2(FABRIC_CACHE_LINE_BYTES);
+  parameter int FABRIC_CACHE_SETS        = 64;
+  parameter int FABRIC_CACHE_WAYS        = 4;
 
   //Parameter: SLAVE_MEMORY_GAP
   //Sets the memory gap size of the slave

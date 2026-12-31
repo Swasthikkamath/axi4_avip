@@ -8,7 +8,7 @@ module axi_cache_controller #(
   parameter int SLAVE_MEM_SIZE  = 12,
 
   // Cache parameters
-  parameter int CACHE_LINE_SIZE = 16,
+  parameter int CACHE_LINE_SIZE = 4 * (DATA_WIDTH/8),   // 4 bus words
   parameter int NUM_SETS        = 64,
   parameter int ASSOCIATIVITY   = 4,
   parameter int NUM_MSHR        = 4,
@@ -117,6 +117,7 @@ module axi_cache_controller #(
   localparam int TAG_BITS         = ADDRESS_WIDTH - OFFSET_BITS - INDEX_BITS;
   localparam int WORDS_PER_LINE   = CACHE_LINE_SIZE / (DATA_WIDTH / 8);
   localparam int WORD_OFFSET_BITS = $clog2(WORDS_PER_LINE);
+  localparam logic [2:0] BUS_SIZE = 3'($clog2(DATA_WIDTH/8));   // AxSIZE of a full bus word
 
   // =========================================================================
   // INTERNAL SIGNAL ALIASES
@@ -323,7 +324,7 @@ module axi_cache_controller #(
     input logic [2:0] size,
     input logic [1:0] burst
   );
-    return (burst == 2'b01) ? size : 3'($clog2(DATA_WIDTH/8));
+    return (burst == 2'b01) ? size : BUS_SIZE;
   endfunction
 
   // Address of a beat, the first beat can be unaligned
@@ -1337,7 +1338,7 @@ end
     s_awaddr  = '{default:'0};
     s_awid    = '{default:'0};
     s_awlen   = '{default:'0};
-    s_awsize  = '{default:3'b010};
+    s_awsize  = '{default:BUS_SIZE};
     s_awburst = '{default:2'b01};
     s_awcache = '{default:'0};
     s_awattr  = '{default:'0};
@@ -1397,7 +1398,7 @@ end
     s_araddr  = '{default:'0};
     s_arlen   = '{default:'0};
     s_arid    = '{default:'0};
-    s_arsize  = '{default:3'b010};
+    s_arsize  = '{default:BUS_SIZE};
     s_arburst = '{default:2'b01};
     s_arcache = '{default:'0};
     s_arattr  = '{default:'0};

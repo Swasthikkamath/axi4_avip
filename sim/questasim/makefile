@@ -61,7 +61,7 @@ usage:
 	echo "To provide compilation argument:";
 	echo "make compile args=+<macro_name>=<macro_value>";
 	echo "";
-	echo "make compile args=+DATA_WIDTH=64";
+	echo "make compile MODE=b2b args=+B2B_MASTERS=2+B2B_SLAVES=2+B2B_DATA_WIDTH=1024";
 	echo "";
 	echo "To simulate individual test:"
 	echo "make simulate test=<test_name> uvm_verbosity=<VERBOSITY_LEVEL>";

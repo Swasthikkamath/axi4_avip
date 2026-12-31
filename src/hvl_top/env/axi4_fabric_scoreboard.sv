@@ -11,9 +11,10 @@ class axi4_scoreboard extends uvm_scoreboard;
    //=============================================================================
   // L3 CACHE CONFIGURATION (SHARED CACHE)
   //=============================================================================
-  localparam int L3_CACHE_SIZE_BYTES       = 4096; //16*4*64
-  localparam int L3_CACHE_LINE_SIZE_BYTES  = 16; // 4 Words
-  localparam int L3_CACHE_ASSOCIATIVITY    = 4;
+  // Same parameters as the fabric, 4 KB at 32 bits and 128 KB at 1024 bits
+  localparam int L3_CACHE_LINE_SIZE_BYTES  = FABRIC_CACHE_LINE_BYTES; // 4 Words
+  localparam int L3_CACHE_ASSOCIATIVITY    = FABRIC_CACHE_WAYS;
+  localparam int L3_CACHE_SIZE_BYTES       = L3_CACHE_LINE_SIZE_BYTES * L3_CACHE_ASSOCIATIVITY * FABRIC_CACHE_SETS;
 
   localparam int L3_NUM_CACHE_LINES = L3_CACHE_SIZE_BYTES / L3_CACHE_LINE_SIZE_BYTES; //256
   localparam int L3_NUM_CACHE_SETS  = L3_NUM_CACHE_LINES / L3_CACHE_ASSOCIATIVITY; // 64
@@ -25,8 +26,8 @@ class axi4_scoreboard extends uvm_scoreboard;
   
   localparam int WORDS_PER_LINE = L3_CACHE_LINE_SIZE_BYTES / (DATA_WIDTH/8);
   localparam int AXI_DATA_BYTES = DATA_WIDTH / 8;
-  // Most beats a burst inside one line can have, one byte per beat
-  localparam int MAX_LINE_BEATS = L3_CACHE_LINE_SIZE_BYTES;
+  // Most beats a burst inside one line can have : one byte per beat, 256 at most in AXI4
+  localparam int MAX_LINE_BEATS = (L3_CACHE_LINE_SIZE_BYTES < 256) ? L3_CACHE_LINE_SIZE_BYTES : 256;
 
   //=============================================================================
   // L3 CACHE LINE STRUCTURE (SHARED)

@@ -27,8 +27,8 @@ module hdl_top;
     if(NO_OF_SLAVES < 1) begin : CHECK_NO_OF_SLAVES
       $error("NO_OF_SLAVES=%0d : the fabric needs at least 1 slave", NO_OF_SLAVES);
     end
-    if(DATA_WIDTH != 32) begin : CHECK_DATA_WIDTH
-      $error("DATA_WIDTH=%0d : the fabric path is supported at 32 bits only", DATA_WIDTH);
+    if(DATA_WIDTH < 32 || DATA_WIDTH > 1024 || (DATA_WIDTH & (DATA_WIDTH-1)) != 0) begin : CHECK_DATA_WIDTH
+      $error("DATA_WIDTH=%0d : the fabric supports 32, 64, 128, 256, 512 and 1024 bits", DATA_WIDTH);
     end
 `endif
   endgenerate
@@ -80,7 +80,10 @@ module hdl_top;
     .ADDRESS_WIDTH (ADDRESS_WIDTH),
     .DATA_WIDTH    (DATA_WIDTH),
     .ID_WIDTH      (ID_WIDTH),
-    .SLAVE_MEM_SIZE(SLAVE_MEMORY_SIZE)
+    .SLAVE_MEM_SIZE(SLAVE_MEMORY_SIZE),
+    .CACHE_LINE_SIZE(FABRIC_CACHE_LINE_BYTES),
+    .NUM_SETS      (FABRIC_CACHE_SETS),
+    .ASSOCIATIVITY (FABRIC_CACHE_WAYS)
   ) axi_interconnect (
     .aclk     (aclk),
     .aresetn  (aresetn),
