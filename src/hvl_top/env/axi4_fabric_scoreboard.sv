@@ -1,18 +1,47 @@
 `ifndef AXI4_L3_CACHE_SCOREBOARD_INCLUDED_
 `define AXI4_L3_CACHE_SCOREBOARD_INCLUDED_
 
+//--------------------------------------------------------------------------------------------
+// Class: axi4_fabric_burst
+// Burst of a master, while the fabric works on its cache lines
+//--------------------------------------------------------------------------------------------
+class axi4_fabric_burst;
+  axi4_master_tx          tx;
+  int                     master;
+  int                     slave;
+  int                     beats;             // beats seen at the master
+  int                     lines_left;        // line requests the cache has not answered yet
+  bit [ADDRESS_WIDTH-1:0] part_addr;         // next part of the data
+  bit                     data_done;         // last write data beat seen
+  bit [1:0]               resp = 2'b01;      // merged response, starts as EXOKAY
+  // Expected read data, one entry per beat of the master
+  bit [DATA_WIDTH-1:0]    rdata [$];
+  bit [STROBE_WIDTH-1:0]  rlanes[$];
+  bit [1:0]               rresp [$];
+  int                     rbeats_ready;      // entries that are complete
+endclass : axi4_fabric_burst
+
+//--------------------------------------------------------------------------------------------
+// Class: axi4_fabric_line
+// One line request that a burst needs. tx holds the address, length and size of this part
+//--------------------------------------------------------------------------------------------
+class axi4_fabric_line;
+  axi4_fabric_burst burst;
+  axi4_master_tx    tx;
+  int               beats;
+endclass : axi4_fabric_line
+
 class axi4_scoreboard extends uvm_scoreboard;
   `uvm_component_utils(axi4_scoreboard)
 
   axi4_master_tx axi4_master_tx_h;
   axi4_slave_tx axi4_slave_tx_h;
-  bit[63:0]master_aw_queue[int][$];     //extended s_idx+awid (32+32)
   int wb_beat_tracker[int];
    //=============================================================================
   // L3 CACHE CONFIGURATION (SHARED CACHE)
   //=============================================================================
-  // Same parameters as the fabric, 4 KB at 32 bits and 128 KB at 1024 bits
-  localparam int L3_CACHE_LINE_SIZE_BYTES  = FABRIC_CACHE_LINE_BYTES; // 4 Words
+  // Same parameters as the fabric
+  localparam int L3_CACHE_LINE_SIZE_BYTES  = FABRIC_CACHE_LINE_BYTES;
   localparam int L3_CACHE_ASSOCIATIVITY    = FABRIC_CACHE_WAYS;
   localparam int L3_CACHE_SIZE_BYTES       = L3_CACHE_LINE_SIZE_BYTES * L3_CACHE_ASSOCIATIVITY * FABRIC_CACHE_SETS;
 
@@ -24,8 +53,12 @@ class axi4_scoreboard extends uvm_scoreboard;
   localparam int L3_TAG_BITS    = ADDRESS_WIDTH - L3_INDEX_BITS - L3_OFFSET_BITS;
   localparam int MAX_MSHR = 4;
   
-  localparam int WORDS_PER_LINE = L3_CACHE_LINE_SIZE_BYTES / (DATA_WIDTH/8);
   localparam int AXI_DATA_BYTES = DATA_WIDTH / 8;
+  // Beats of a whole line at the slave. On a bus wider than a line it is one beat, that
+  // uses only the lanes of the line
+  localparam int LINE_BEAT_BYTES = FABRIC_CACHE_DATA_WIDTH / 8;
+  localparam int LINE_BEAT_SIZE  = $clog2(LINE_BEAT_BYTES);
+  localparam int WORDS_PER_LINE  = L3_CACHE_LINE_SIZE_BYTES / LINE_BEAT_BYTES;
   // Most beats a burst inside one line can have : one byte per beat, 256 at most in AXI4
   localparam int MAX_LINE_BEATS = (L3_CACHE_LINE_SIZE_BYTES < 256) ? L3_CACHE_LINE_SIZE_BYTES : 256;
 
@@ -184,15 +217,6 @@ typedef struct {
     int master_id;
     int slave_id;
     bit address_granted;
-    bit write_data_complete;
-    int beats_received;
-  } pending_write_transaction_t;
-
-  typedef struct {
-    axi4_master_tx tx;
-    int master_id;
-    int slave_id;
-    bit address_granted;
     bit expected_l3_hit;
     time addr_request_time;
     bit prediction_made;
@@ -200,7 +224,6 @@ typedef struct {
     int beats_compared;
   } pending_read_transaction_t;
 
-  pending_write_transaction_t pending_write_txns[int][int][int][$];  //changed 3rd dimension here
   pending_read_transaction_t pending_read_txns[int][bit[ID_WIDTH-1:0]][$];
 
   //=============================================================================
@@ -219,13 +242,56 @@ typedef struct {
 
   virtual axi4_fabric_arb_if arb_vif;
 
-  // Slaves of the outstanding transactions, [master][id], oldest first.
+  // Outstanding bursts, [master][id], oldest first.
   // Responses with the same ID come back in this order.
-  int wr_resp_order[int][int][$];
-  int rd_resp_order[int][int][$];
+  axi4_fabric_burst wr_resp_order[int][int][$];
+  axi4_fabric_burst rd_resp_order[int][int][$];
+
+  // Bursts whose write data is not complete, per master in AW order
+  axi4_fabric_burst wr_data_order[int][$];
+
+  //=============================================================================
+  // LINE REQUESTS
+  // Each burst is cut at the line boundaries. The lines it needs are queued here in
+  // address order, per slave port. Every request the cache accepts has to be the next one
+  // of this list, so a line that is not looked up, looked up twice or with a wrong
+  // address is an error
+  //=============================================================================
+  axi4_fabric_line line_wr_exp[int][$];
+  axi4_fabric_line line_rd_exp[int][$];
+  axi4_master_tx   line_w_exp [int][$];          // write data, one entry per part
+  // A slave port has one write and one read in the cache at a time
+  axi4_fabric_line line_wr_active[NO_OF_SLAVES];
+  axi4_fabric_line line_rd_active[NO_OF_SLAVES];
+
+  // What the fabric showed at one clock, see axi4_fabric_arb_if
+  typedef struct packed {
+    bit                                   aw, aw_hit;
+    bit [EXT_ID_WIDTH-1:0]                awid;
+    bit [ADDRESS_WIDTH-1:0]               awaddr;
+    bit [7:0]                             awlen;
+    bit [2:0]                             awsize;
+    bit                                   w, wlast;
+    bit [FABRIC_CACHE_DATA_WIDTH-1:0]     wdata;
+    bit [(FABRIC_CACHE_DATA_WIDTH/8)-1:0] wstrb;
+    bit                                   b;
+    bit [EXT_ID_WIDTH-1:0]                bid;
+    bit [1:0]                             bresp;
+    bit                                   ar, ar_hit;
+    bit [EXT_ID_WIDTH-1:0]                arid;
+    bit [ADDRESS_WIDTH-1:0]               araddr;
+    bit [7:0]                             arlen;
+    bit [2:0]                             arsize;
+    bit                                   r, rlast;
+    bit [EXT_ID_WIDTH-1:0]                rid;
+    bit [FABRIC_CACHE_DATA_WIDTH-1:0]     rdata;
+    bit [1:0]                             rresp;
+  } scb_line_event_s;
+
+  int line_lookups_checked;       // line requests that were compared
+  int line_multi_bursts;          // bursts that needed more than one line
 
   event slave_write_addr_granted[int];
-  event slave_read_addr_granted[int];
 
   //=============================================================================
   // TLM FIFOs
@@ -461,9 +527,10 @@ typedef struct {
   // Reference model and utility functions
   extern virtual function int get_slave_index(logic[ADDRESS_WIDTH-1:0] addr);
   extern function int scb_step_bytes(int size, int burst);
-  extern function int scb_mshr_beat_word(int i, int beat);
+  extern function int scb_lane0_offset(bit [ADDRESS_WIDTH-1:0] addr);
+  extern function int scb_mshr_beat_base(int i, int beat);
   extern function void apply_write_merge(
-    input int                      line_word,
+    input int                      line_base,
     input logic [DATA_WIDTH-1:0]   wdata,
     input logic [STROBE_WIDTH-1:0] wstrb,
     input int                      set,
@@ -471,6 +538,22 @@ typedef struct {
   extern virtual function void ref_model_write(axi4_master_tx m_tx, int slave_idx, int master_idx);
   extern virtual function void ref_model_read(axi4_master_tx m_tx, int slave_idx);
   
+  // Line requests between the line splitter and the cache
+  extern virtual function void scb_split_burst(axi4_fabric_burst burst, bit is_write);
+  extern virtual function void scb_split_write_beat(axi4_fabric_burst burst, axi4_master_tx beat_tx);
+  extern virtual function bit [STROBE_WIDTH-1:0] scb_part_lanes(bit [ADDRESS_WIDTH-1:0] addr, int size);
+  extern virtual function bit [ADDRESS_WIDTH-1:0] scb_next_addr(bit [ADDRESS_WIDTH-1:0] addr, int size);
+  extern virtual function bit [1:0] scb_merge_resp(bit [1:0] a, bit [1:0] b);
+  extern virtual function void scb_compare_line(string channel, int s, axi4_fabric_line line,
+    int act_id, bit [ADDRESS_WIDTH-1:0] act_addr, int act_len, int act_size,
+    int exp_id, bit [ADDRESS_WIDTH-1:0] exp_addr, int exp_len, int exp_size);
+  extern virtual task monitor_lines();
+  extern virtual task line_write_request(int s_idx, scb_line_event_s ev);
+  extern virtual task line_write_data(int s_idx, scb_line_event_s ev);
+  extern virtual task line_write_response(int s_idx, scb_line_event_s ev);
+  extern virtual task line_read_request(int s_idx, scb_line_event_s ev);
+  extern virtual task line_read_data(int s_idx, scb_line_event_s ev);
+
   // Arbitration checking
   extern virtual task monitor_arbitration();
   extern virtual function int expected_grant(int slave_id, int last_granted,
@@ -601,10 +684,18 @@ endfunction : build_phase
 
 function void axi4_scoreboard::check_phase(uvm_phase phase);
   super.check_phase(phase);
+  // Lines that a burst needs but that were never looked up
+  for(int s = 0; s < NO_OF_SLAVES; s++)
+    if(line_wr_exp[s].size() != 0 || line_rd_exp[s].size() != 0)
+      `uvm_warning("LINES_NOT_LOOKED_UP", $sformatf("S[%0d] at the end of the test %0d write and %0d read line lookups are missing", s, line_wr_exp[s].size(), line_rd_exp[s].size()))
 endfunction
 
 function void axi4_scoreboard::report_phase(uvm_phase phase);
   super.report_phase(phase);
+  `uvm_info("LINE_SUMMARY",
+    $sformatf("Cache line lookups checked=%0d, bursts over more than one line=%0d | read hit=%0d miss=%0d | write hit=%0d miss=%0d | write backs=%0d",
+              line_lookups_checked, line_multi_bursts, l3_total_read_hits, l3_total_read_misses,
+              l3_total_write_hits, l3_total_write_misses, l3_writebacks_to_memory), UVM_NONE)
 endfunction
 
 
@@ -686,6 +777,8 @@ function void axi4_scoreboard::init_l3_cache_model();
   for(int s = 0; s < NO_OF_SLAVES; s++) begin
     scb_wr_hit[s] = '{default:0};
     scb_wb_mshr[s] = -1;
+    line_wr_active[s] = null;
+    line_rd_active[s] = null;
   end
 
   // Initialize R-channel tracking (FIX ISSUE #2)
@@ -1180,9 +1273,9 @@ function void axi4_scoreboard::scb_update_mshr_beat(
    if(scb_mshr[i].beat_count >= WORDS_PER_LINE) return;
 
    for(int b = 0; b < AXI_DATA_BYTES; b++) begin
-     int byte_offset = scb_mshr[i].beat_count * AXI_DATA_BYTES + b;
+     int byte_offset = scb_lane0_offset(scb_mshr[i].line_addr + scb_mshr[i].beat_count * LINE_BEAT_BYTES) + b;
      
-     if(byte_offset < L3_CACHE_LINE_SIZE_BYTES) begin
+     if(byte_offset >= 0 && byte_offset < L3_CACHE_LINE_SIZE_BYTES) begin
        l3_cache[scb_mshr[i].index][scb_mshr[i].way].data[byte_offset] = 
          data[8*b +: 8];
      end
@@ -1243,17 +1336,26 @@ endfunction : scb_update_mshr_write_data
 // the fabric moves on one word per beat for them
 //=============================================================================
 function int axi4_scoreboard::scb_step_bytes(int size, int burst);
-  return (burst == 1) ? (1 << size) : AXI_DATA_BYTES;
+  return (burst == 1) ? (1 << size) : LINE_BEAT_BYTES;
 endfunction : scb_step_bytes
 
 //=============================================================================
-// Function: scb_mshr_beat_word
-// Word, counted from the start of the line, that a beat of the buffered write is for
+// Function: scb_lane0_offset
+// Position of byte lane 0 of the beat at this address, counted from the start of its line.
+// Negative when the bus is wider than a line and the line is not on the lowest lanes
 //=============================================================================
-function int axi4_scoreboard::scb_mshr_beat_word(int i, int beat);
+function int axi4_scoreboard::scb_lane0_offset(bit [ADDRESS_WIDTH-1:0] addr);
+  return int'(addr % L3_CACHE_LINE_SIZE_BYTES) - int'(addr % AXI_DATA_BYTES);
+endfunction : scb_lane0_offset
+
+//=============================================================================
+// Function: scb_mshr_beat_base
+// Position of byte lane 0 of a beat of the buffered write, counted from the start of the line
+//=============================================================================
+function int axi4_scoreboard::scb_mshr_beat_base(int i, int beat);
   int step_bytes = scb_step_bytes(int'(scb_mshr_tx[i].awsize), int'(scb_mshr_tx[i].awburst));
-  return ((scb_mshr[i].start_byte / step_bytes + beat) * step_bytes) / AXI_DATA_BYTES;
-endfunction : scb_mshr_beat_word
+  return scb_lane0_offset(scb_mshr[i].line_addr + (scb_mshr[i].start_byte / step_bytes + beat) * step_bytes);
+endfunction : scb_mshr_beat_base
 
 //=============================================================================
 // Function: apply_write_merge
@@ -1313,17 +1415,11 @@ function void axi4_scoreboard::scb_release_mshr(
 
    // Apply buffered writes after refill
    for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
-      int line_word;
-       line_word = scb_mshr_beat_word(i, b);
-      if(line_word >= WORDS_PER_LINE)
-         break;
-        apply_write_merge(line_word, scb_mshr[i].wdata_buf[b],scb_mshr[i].wstrb_buf[b], set, way);
-     $display("[SCB_MERGE] time=%0t mshr=%0d set=%0d way=%0d word[%0d]=0x%0h",
-         $time, i, set, way, line_word,
-         {l3_cache[set][way].data[line_word*AXI_DATA_BYTES+3],
-          l3_cache[set][way].data[line_word*AXI_DATA_BYTES+2],
-          l3_cache[set][way].data[line_word*AXI_DATA_BYTES+1],
-          l3_cache[set][way].data[line_word*AXI_DATA_BYTES+0]});
+      int line_base;
+       line_base = scb_mshr_beat_base(i, b);
+        apply_write_merge(line_base, scb_mshr[i].wdata_buf[b],scb_mshr[i].wstrb_buf[b], set, way);
+     $display("[SCB_MERGE] time=%0t mshr=%0d set=%0d way=%0d lane0=%0d wdata=0x%0h wstrb=0x%0h",
+         $time, i, set, way, line_base, scb_mshr[i].wdata_buf[b], scb_mshr[i].wstrb_buf[b]);
       // ------------------------------------------------------------------
       // NEW: WRITE-MISS DATA MATCH/MISMATCH — verify the byte just merged
       // into l3_cache[][] equals the exact wdata/wstrb byte the master
@@ -1335,17 +1431,17 @@ function void axi4_scoreboard::scb_release_mshr(
           byte merged_byte;
 
           expected_byte = scb_mshr[i].wdata_buf[b][8*lane +: 8];
-          merged_byte   = l3_cache[set][way].data[line_word*AXI_DATA_BYTES+lane];
+          merged_byte   = l3_cache[set][way].data[line_base+lane];
 
           if(expected_byte !== merged_byte) begin
             `uvm_error("WR_MISS_DATA_MISMATCH",
-              $sformatf("mshr=%0d set=%0d way=%0d beat=%0d word=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h",
-                        i, set, way, b, line_word, lane, expected_byte, merged_byte))
+              $sformatf("mshr=%0d set=%0d way=%0d beat=%0d lane0=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h",
+                        i, set, way, b, line_base, lane, expected_byte, merged_byte))
           end
           else begin
             `uvm_info("WR_MISS_DATA_MATCH",
-              $sformatf("mshr=%0d set=%0d way=%0d beat=%0d word=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h — MATCH",
-                        i, set, way, b, line_word, lane, expected_byte, merged_byte),
+              $sformatf("mshr=%0d set=%0d way=%0d beat=%0d lane0=%0d lane=%0d Expected(wdata)=0x%0h Got(merged)=0x%0h — MATCH",
+                        i, set, way, b, line_base, lane, expected_byte, merged_byte),
               UVM_HIGH)
           end
         end
@@ -1401,7 +1497,7 @@ endfunction : scb_is_fwd_write
 function void axi4_scoreboard::scb_fwd_write_to_memory(input int i);
   longint beat_addr;
   for(int b = 0; b < scb_mshr[i].wbeat_count; b++) begin
-    beat_addr = longint'(scb_mshr[i].line_addr) + scb_mshr_beat_word(i, b) * AXI_DATA_BYTES;
+    beat_addr = longint'(scb_mshr[i].line_addr) + scb_mshr_beat_base(i, b);
     for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
       if(scb_mshr[i].wstrb_buf[b][lane])
         referenceData[scb_mshr[i].slave][beat_addr + lane] = scb_mshr[i].wdata_buf[b][8*lane +: 8];
@@ -1695,9 +1791,8 @@ function void axi4_scoreboard::l3_handle_write_data(
     longint temp_addr = m_tx.awaddr;
 
     $display("[SCB_WR_HIT_MERGE_START] time=%0t master=%0d set=%0d way=%0d addr=0x%0h", $time, master_id, set, way, m_tx.awaddr);
-    // Start of the word of this beat, the strobes select the bytes in it
-    line_offset = int'((scb_wr_hit[slave_idx].start_addr + beat * scb_wr_hit[slave_idx].bytes_per_beat) % L3_CACHE_LINE_SIZE_BYTES);
-    line_offset = (line_offset / AXI_DATA_BYTES) * AXI_DATA_BYTES;
+    // Position of byte lane 0 of this beat, the strobes select the bytes
+    line_offset = scb_lane0_offset(scb_wr_hit[slave_idx].start_addr + beat * scb_wr_hit[slave_idx].bytes_per_beat);
     
     for(int b = 0; b < (DATA_WIDTH/8); b++) begin
       if(m_tx.wstrb[0][b]) begin
@@ -1840,6 +1935,486 @@ function void axi4_scoreboard::check_read_rr_arbitration(int slave_id, int grant
 
   rr_read_last_granted[slave_id] = granted_master;
 endfunction : check_read_rr_arbitration
+
+//=============================================================================
+// Function: scb_next_addr
+// Address after a beat of this size, the first beat can be unaligned
+//=============================================================================
+function bit [ADDRESS_WIDTH-1:0] axi4_scoreboard::scb_next_addr(bit [ADDRESS_WIDTH-1:0] addr, int size);
+  return ((addr >> size) + 1) << size;
+endfunction : scb_next_addr
+
+//=============================================================================
+// Function: scb_part_lanes
+// Byte lanes from this address to the end of its aligned block of 2**size bytes
+//=============================================================================
+function bit [STROBE_WIDTH-1:0] axi4_scoreboard::scb_part_lanes(bit [ADDRESS_WIDTH-1:0] addr, int size);
+  int first_lane = int'(addr % AXI_DATA_BYTES);
+  int end_lane   = ((first_lane >> size) + 1) << size;
+  scb_part_lanes = '0;
+  for(int lane = first_lane; lane < end_lane; lane++)
+    scb_part_lanes[lane] = 1'b1;
+endfunction : scb_part_lanes
+
+//=============================================================================
+// Function: scb_merge_resp
+// One response for several : an error wins, EXOKAY only when every one is EXOKAY
+//=============================================================================
+function bit [1:0] axi4_scoreboard::scb_merge_resp(bit [1:0] a, bit [1:0] b);
+  if(a[1] || b[1])
+    return (a > b) ? a : b;
+  return a & b;
+endfunction : scb_merge_resp
+
+//=============================================================================
+// Function: scb_split_burst
+// Lists the lines that a burst touches, from its address range. Each line needs its own
+// lookup in the cache. At 1024 bits one beat already needs two lines.
+// FIXED and WRAP are not supported by the fabric, they are not cut.
+//=============================================================================
+function void axi4_scoreboard::scb_split_burst(axi4_fabric_burst burst, bit is_write);
+  bit [ADDRESS_WIDTH-1:0] addr;
+  longint                 end_addr;    // first byte after the burst
+  longint                 line_end;
+  int                     size, len, burst_type, part_size, parts;
+  axi4_fabric_line        line;
+
+  addr       = is_write ? burst.tx.awaddr        : burst.tx.araddr;
+  size       = is_write ? int'(burst.tx.awsize)  : int'(burst.tx.arsize);
+  len        = is_write ? int'(burst.tx.awlen)   : int'(burst.tx.arlen);
+  burst_type = is_write ? int'(burst.tx.awburst) : int'(burst.tx.arburst);
+  part_size  = (size > LINE_BEAT_SIZE) ? LINE_BEAT_SIZE : size;
+  end_addr   = ((longint'(addr) >> size) + len + 1) << size;
+
+  burst.part_addr = addr;
+  while(longint'(addr) < end_addr) begin
+    line_end = longint'(get_line_base_addr(addr)) + L3_CACHE_LINE_SIZE_BYTES;
+    if(line_end > end_addr || burst_type != 1)
+      line_end = end_addr;
+    parts = int'((line_end >> part_size) - (longint'(addr) >> part_size));
+
+    line       = new();
+    line.burst = burst;
+    $cast(line.tx, burst.tx.clone());
+    if(is_write) begin
+      line.tx.awaddr = addr;
+      line.tx.awlen  = parts - 1;
+      $cast(line.tx.awsize, part_size);
+      line_wr_exp[burst.slave].push_back(line);
+    end
+    else begin
+      line.tx.araddr = addr;
+      line.tx.arlen  = parts - 1;
+      $cast(line.tx.arsize, part_size);
+      line_rd_exp[burst.slave].push_back(line);
+    end
+    burst.lines_left++;
+    addr = ADDRESS_WIDTH'(line_end);
+    if(line_end > longint'(addr))
+      break;                           // end of the address space
+  end
+  if(burst.lines_left > 1)
+    line_multi_bursts++;
+endfunction : scb_split_burst
+
+//=============================================================================
+// Function: scb_split_write_beat
+// Cuts a write data beat into the parts that go to the cache. A part keeps its lanes on the
+// bus of the master, only the strobes of the other lanes are taken away
+//=============================================================================
+function void axi4_scoreboard::scb_split_write_beat(axi4_fabric_burst burst, axi4_master_tx beat_tx);
+  axi4_master_tx          part_tx;
+  bit [ADDRESS_WIDTH-1:0] next_addr;
+  int                     size, part_size;
+  bit                     last_part;
+
+  size      = int'(burst.tx.awsize);
+  part_size = (size > LINE_BEAT_SIZE) ? LINE_BEAT_SIZE : size;
+  do begin
+    next_addr = scb_next_addr(burst.part_addr, part_size);
+    last_part = (next_addr % (1 << size)) == 0;
+    part_tx   = axi4_master_tx::type_id::create("part_tx");
+    part_tx.awid   = burst.tx.awid;
+    part_tx.awaddr = burst.part_addr;
+    part_tx.wdata.push_back(beat_tx.wdata[0]);
+    part_tx.wstrb.push_back(beat_tx.wstrb[0] & scb_part_lanes((burst.part_addr >> part_size) << part_size, part_size));
+    // Last part of its line, or of the burst
+    part_tx.wlast = (last_part && burst.beats == burst.tx.awlen + 1) ||
+                    (burst.tx.awburst == 1 && next_addr % L3_CACHE_LINE_SIZE_BYTES == 0);
+    line_w_exp[burst.slave].push_back(part_tx);
+    burst.part_addr = next_addr;
+  end while(!last_part);
+endfunction : scb_split_write_beat
+
+//=============================================================================
+// Function: scb_compare_line
+// The request the cache accepted has to be the line that the burst needs next
+//=============================================================================
+function void axi4_scoreboard::scb_compare_line(string channel, int s, axi4_fabric_line line,
+    int act_id, bit [ADDRESS_WIDTH-1:0] act_addr, int act_len, int act_size,
+    int exp_id, bit [ADDRESS_WIDTH-1:0] exp_addr, int exp_len, int exp_size);
+  line_lookups_checked++;
+  if(act_id != exp_id || act_addr != exp_addr || act_len != exp_len || act_size != exp_size)
+    `uvm_error("LINE_REQUEST_MISMATCH",
+      $sformatf("M[%0d] S[%0d] %s line request ID=0x%0h ADDR=0x%0h LEN=%0d SIZE=%0d, expected ID=0x%0h ADDR=0x%0h LEN=%0d SIZE=%0d",
+                line.burst.master, s, channel, act_id, act_addr, act_len, act_size, exp_id, exp_addr, exp_len, exp_size))
+endfunction : scb_compare_line
+
+//=============================================================================
+// Task: monitor_lines
+// Follows the requests between the line splitter and the cache and drives the cache model.
+// The splitter has a register between the master and the cache, and the cache between a
+// lookup and its slave request and between slave data and its response. So what a request
+// depends on was seen by the monitors at an earlier clock.
+// Lookups come first : in the clock of a response the cache still holds what it frees.
+//=============================================================================
+task axi4_scoreboard::monitor_lines();
+  scb_line_event_s ev[NO_OF_SLAVES];
+
+  if(!uvm_config_db#(virtual axi4_fabric_arb_if)::get(this, "", "axi4_fabric_arb_if", arb_vif)) begin
+    `uvm_fatal("FATAL_ARB_IF", "Couldn't get axi4_fabric_arb_if from config_db")
+  end
+
+  forever begin
+    @(arb_vif.arbCb);
+
+    if(arb_vif.arbCb.aresetn !== 1'b1)
+      continue;
+
+    for(int s = 0; s < NO_OF_SLAVES; s++) begin
+      // === : an X before the first reset is not a handshake
+      ev[s].aw     = (arb_vif.arbCb.line_aw[s] === 1'b1);
+      ev[s].w      = (arb_vif.arbCb.line_w[s] === 1'b1);
+      ev[s].b      = (arb_vif.arbCb.line_b[s] === 1'b1);
+      ev[s].ar     = (arb_vif.arbCb.line_ar[s] === 1'b1);
+      ev[s].r      = (arb_vif.arbCb.line_r[s] === 1'b1);
+      ev[s].aw_hit = arb_vif.arbCb.line_aw_hit[s];
+      ev[s].ar_hit = arb_vif.arbCb.line_ar_hit[s];
+      ev[s].awid   = arb_vif.arbCb.line_awid[s];
+      ev[s].awaddr = arb_vif.arbCb.line_awaddr[s];
+      ev[s].awlen  = arb_vif.arbCb.line_awlen[s];
+      ev[s].awsize = arb_vif.arbCb.line_awsize[s];
+      ev[s].wlast  = arb_vif.arbCb.line_wlast[s];
+      ev[s].wdata  = arb_vif.arbCb.line_wdata[s];
+      ev[s].wstrb  = arb_vif.arbCb.line_wstrb[s];
+      ev[s].bid    = arb_vif.arbCb.line_bid[s];
+      ev[s].bresp  = arb_vif.arbCb.line_bresp[s];
+      ev[s].arid   = arb_vif.arbCb.line_arid[s];
+      ev[s].araddr = arb_vif.arbCb.line_araddr[s];
+      ev[s].arlen  = arb_vif.arbCb.line_arlen[s];
+      ev[s].arsize = arb_vif.arbCb.line_arsize[s];
+      ev[s].rlast  = arb_vif.arbCb.line_rlast[s];
+      ev[s].rid    = arb_vif.arbCb.line_rid[s];
+      ev[s].rdata  = arb_vif.arbCb.line_rdata[s];
+      ev[s].rresp  = arb_vif.arbCb.line_rresp[s];
+    end
+
+    for(int s = 0; s < NO_OF_SLAVES; s++) begin
+      if(ev[s].ar) line_read_request(s, ev[s]);
+      if(ev[s].aw) line_write_request(s, ev[s]);
+    end
+    for(int s = 0; s < NO_OF_SLAVES; s++) begin
+      if(ev[s].w) line_write_data(s, ev[s]);
+      if(ev[s].b) line_write_response(s, ev[s]);
+      if(ev[s].r) line_read_data(s, ev[s]);
+    end
+  end
+endtask : monitor_lines
+
+//=============================================================================
+// Task: line_write_request
+// Lookup of one line for a write
+//=============================================================================
+task axi4_scoreboard::line_write_request(int s_idx, scb_line_event_s ev);
+  axi4_fabric_line line;
+  bit              expected_hit;
+
+  if(line_wr_exp[s_idx].size() == 0) begin
+    `uvm_error("LINE_WR_UNEXPECTED", $sformatf("S[%0d] the cache got a write for line 0x%0h that no burst needs", s_idx, get_line_base_addr(ev.awaddr)))
+    return;
+  end
+  if(line_wr_active[s_idx] != null)
+    `uvm_error("LINE_WR_OVERLAP", $sformatf("S[%0d] write request ADDR=0x%0h before the last one was answered", s_idx, ev.awaddr))
+  line = line_wr_exp[s_idx].pop_front();
+  line_wr_active[s_idx] = line;
+
+  scb_compare_line("write", s_idx, line, int'(ev.awid), ev.awaddr, int'(ev.awlen), int'(ev.awsize),
+                   int'(EXT_ID_WIDTH'({line.burst.master, line.tx.awid[ID_WIDTH-1:0]})),
+                   line.tx.awaddr, int'(line.tx.awlen), int'(line.tx.awsize));
+
+  // HIT  : scb_wr_hit[s_idx] is valid. MISS or forwarded : an MSHR is allocated
+  l3_handle_write_request(line.burst.master, line.tx, s_idx);
+  expected_hit = scb_wr_hit[s_idx].valid;
+
+  if(ev.aw_hit != expected_hit)
+    `uvm_error("LINE_WR_HIT_MISMATCH",
+      $sformatf("M[%0d] S[%0d] write line=0x%0h AWCACHE=0x%0h : the cache says %s, expected %s",
+                line.burst.master, s_idx, get_line_base_addr(line.tx.awaddr), line.tx.awcache,
+                ev.aw_hit ? "HIT" : "MISS", expected_hit ? "HIT" : "MISS"))
+
+  `uvm_info("LINE_LOOKUP",
+    $sformatf("M[%0d] S[%0d] WRITE %s line=0x%0h, burst AWADDR=0x%0h AWLEN=%0d AWSIZE=%0d",
+              line.burst.master, s_idx, expected_hit ? "HIT " : "MISS", get_line_base_addr(line.tx.awaddr),
+              line.burst.tx.awaddr, line.burst.tx.awlen, line.burst.tx.awsize), UVM_LOW)
+endtask : line_write_request
+
+//=============================================================================
+// Task: line_write_data
+// Data of one line write, compared with the data of the master
+//=============================================================================
+task axi4_scoreboard::line_write_data(int s_idx, scb_line_event_s ev);
+  axi4_fabric_line           line;
+  axi4_master_tx             part_tx;
+  bit [STROBE_WIDTH-1:0]     act_strb;
+  bit [DATA_WIDTH-1:0]       act_data;
+  int                        first_lane;     // lane 0 of the cache bus on the bus of the master
+
+  line = line_wr_active[s_idx];
+  if(line == null || line_w_exp[s_idx].size() == 0) begin
+    `uvm_error("LINE_W_UNEXPECTED", $sformatf("S[%0d] write data for the cache without a request or without data of the master", s_idx))
+    return;
+  end
+  part_tx = line_w_exp[s_idx].pop_front();
+  line.beats++;
+
+  first_lane = (int'(part_tx.awaddr % AXI_DATA_BYTES) / LINE_BEAT_BYTES) * LINE_BEAT_BYTES;
+  act_strb   = STROBE_WIDTH'(ev.wstrb) << first_lane;
+  act_data   = DATA_WIDTH'(ev.wdata) << (8*first_lane);
+
+  if(act_strb != part_tx.wstrb[0])
+    `uvm_error("LINE_WSTRB_MISMATCH", $sformatf("M[%0d] S[%0d] ADDR=0x%0h Expected=0x%0h Got=0x%0h", line.burst.master, s_idx, part_tx.awaddr, part_tx.wstrb[0], act_strb))
+  for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
+    if(part_tx.wstrb[0][lane] && act_data[8*lane +: 8] != part_tx.wdata[0][8*lane +: 8])
+      `uvm_error("LINE_WDATA_MISMATCH", $sformatf("M[%0d] S[%0d] ADDR=0x%0h lane=%0d Expected=0x%0h Got=0x%0h", line.burst.master, s_idx, part_tx.awaddr, lane, part_tx.wdata[0][8*lane +: 8], act_data[8*lane +: 8]))
+  if(ev.wlast != part_tx.wlast || ev.wlast != (line.beats == int'(line.tx.awlen) + 1))
+    `uvm_error("LINE_WLAST_MISMATCH", $sformatf("M[%0d] S[%0d] ADDR=0x%0h WLAST=%0b at beat %0d of %0d", line.burst.master, s_idx, part_tx.awaddr, ev.wlast, line.beats, line.tx.awlen + 1))
+
+  l3_handle_write_data(line.burst.master, part_tx, s_idx);
+endtask : line_write_data
+
+//=============================================================================
+// Task: line_write_response
+// The cache has finished one line of a write
+//=============================================================================
+task axi4_scoreboard::line_write_response(int s_idx, scb_line_event_s ev);
+  axi4_fabric_line line;
+  int              mshr_idx;
+  int              m_idx;
+
+  line = line_wr_active[s_idx];
+  if(line == null) begin
+    `uvm_error("LINE_B_UNEXPECTED", $sformatf("S[%0d] write response of the cache without a request", s_idx))
+    return;
+  end
+  line_wr_active[s_idx] = null;
+  m_idx = line.burst.master;
+
+  if(line.beats != int'(line.tx.awlen) + 1)
+    `uvm_error("LINE_B_BEFORE_WLAST", $sformatf("M[%0d] S[%0d] line=0x%0h answered after %0d of %0d data beats", m_idx, s_idx, get_line_base_addr(line.tx.awaddr), line.beats, line.tx.awlen + 1))
+
+  mshr_idx = scb_find_existing_mshr(line.tx.awaddr);
+
+  if(mshr_idx != -1 && scb_mshr[mshr_idx].is_write && scb_mshr[mshr_idx].master == m_idx) begin
+    //-------------------------------------------------------------
+    // WRITE MISS OR FORWARDED WRITE COMPLETION
+    //-------------------------------------------------------------
+    if(scb_mshr[mshr_idx].needs_writeback && !scb_mshr[mshr_idx].wb_done)
+      `uvm_error("BRESP_BEFORE_WB_DONE", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: BRESP before writeback BRESP completed", m_idx, s_idx, ev.bid, mshr_idx))
+
+    if(!scb_mshr[mshr_idx].done)
+      `uvm_error("BRESP_BEFORE_REFILL", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: BRESP before refill complete", m_idx, s_idx, ev.bid, mshr_idx))
+
+    // The response of a forwarded write is the response of the slave
+    if(scb_mshr[mshr_idx].fwd && scb_mshr[mshr_idx].resp_code != ev.bresp)
+      `uvm_error("FWD_BRESP_MISMATCH", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: BRESP=0x%0h but slave answered 0x%0h", m_idx, s_idx, ev.bid, mshr_idx, ev.bresp, scb_mshr[mshr_idx].resp_code))
+
+    // Store BRESP code — scb_release_mshr uses it
+    scb_mshr[mshr_idx].resp_code = ev.bresp;
+
+    // Release MSHR: applies buffered wdata, sets L3_DIRTY
+    scb_release_mshr(mshr_idx, 1 /*resp_accepted*/);
+
+    `uvm_info("WR_MISS_COMPLETE", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d] released — line=0x%0h BRESP=0x%0h", m_idx, s_idx, ev.bid, mshr_idx, get_line_base_addr(line.tx.awaddr), ev.bresp), UVM_MEDIUM)
+  end
+  else begin
+    //-------------------------------------------------------------
+    // WRITE HIT COMPLETION, the data was merged in line_write_data
+    //-------------------------------------------------------------
+    if(ev.bresp != 2'b00)
+      `uvm_error("HIT_BRESP_NOT_OKAY", $sformatf("M[%0d] S[%0d] BID=0x%0h write-hit BRESP=0x%0h expected OKAY", m_idx, s_idx, ev.bid, ev.bresp))
+    `uvm_info("WR_HIT_COMPLETE",$sformatf("M[%0d] S[%0d] BID=0x%0h write-hit complete line=0x%0h", m_idx, s_idx, ev.bid, get_line_base_addr(line.tx.awaddr)), UVM_MEDIUM)
+  end
+
+  line.burst.resp = scb_merge_resp(line.burst.resp, ev.bresp);
+  line.burst.lines_left--;
+endtask : line_write_response
+
+//=============================================================================
+// Task: line_read_request
+// Lookup of one line for a read, and the data that is expected for it
+//=============================================================================
+task axi4_scoreboard::line_read_request(int s_idx, scb_line_event_s ev);
+  axi4_fabric_line           line;
+  pending_read_transaction_t pending_tx;
+  bit                        expected_l3_hit;
+  int                        m_idx;
+
+  if(line_rd_exp[s_idx].size() == 0) begin
+    `uvm_error("LINE_RD_UNEXPECTED", $sformatf("S[%0d] the cache got a read for line 0x%0h that no burst needs", s_idx, get_line_base_addr(ev.araddr)))
+    return;
+  end
+  if(line_rd_active[s_idx] != null)
+    `uvm_error("LINE_RD_OVERLAP", $sformatf("S[%0d] read request ADDR=0x%0h before the last one was answered", s_idx, ev.araddr))
+  line = line_rd_exp[s_idx].pop_front();
+  line_rd_active[s_idx] = line;
+  m_idx = line.burst.master;
+
+  scb_compare_line("read", s_idx, line, int'(ev.arid), ev.araddr, int'(ev.arlen), int'(ev.arsize),
+                   int'(EXT_ID_WIDTH'({m_idx, line.tx.arid[ID_WIDTH-1:0]})),
+                   line.tx.araddr, int'(line.tx.arlen), int'(line.tx.arsize));
+
+  // L3 lookup — sets expected_l3_hit, allocates MSHR on miss
+  l3_handle_read_request(m_idx, line.tx, expected_l3_hit);
+
+  if(ev.ar_hit != expected_l3_hit)
+    `uvm_error("LINE_RD_HIT_MISMATCH",
+      $sformatf("M[%0d] S[%0d] read line=0x%0h ARCACHE=0x%0h : the cache says %s, expected %s",
+                m_idx, s_idx, get_line_base_addr(line.tx.araddr), line.tx.arcache,
+                ev.ar_hit ? "HIT" : "MISS", expected_l3_hit ? "HIT" : "MISS"))
+
+  `uvm_info("LINE_LOOKUP",
+    $sformatf("M[%0d] S[%0d] READ  %s line=0x%0h, burst ARADDR=0x%0h ARLEN=%0d ARSIZE=%0d",
+              m_idx, s_idx, expected_l3_hit ? "HIT " : "MISS", get_line_base_addr(line.tx.araddr),
+              line.burst.tx.araddr, line.burst.tx.arlen, line.burst.tx.arsize), UVM_LOW)
+
+  $cast(pending_tx.tx, line.tx.clone());
+
+  if(expected_l3_hit) begin
+    bit [L3_TAG_BITS-1:0]    tag;
+    bit [L3_INDEX_BITS-1:0]  index;
+    bit [L3_OFFSET_BITS-1:0] offset;
+    int                      hit_way;
+    bit [ADDRESS_WIDTH-1:0]  beat_addr;
+    bit [STROBE_WIDTH-1:0]   lanes;
+
+    l3_cache_decode_address(line.tx.araddr, tag, index, offset);
+    hit_way = -1;
+    for(int w = 0; w < L3_CACHE_ASSOCIATIVITY; w++) begin
+      if(l3_cache[index][w].valid                &&
+         l3_cache[index][w].tag   == tag         &&
+         l3_cache[index][w].state != L3_INVALID  &&
+         l3_cache[index][w].state != L3_FILLING) begin
+        hit_way = w;
+        break;
+      end
+    end
+
+    // HIT: expected data from the line
+    beat_addr = line.tx.araddr;
+    pending_tx.tx.rdata = new[line.tx.arlen + 1];
+    foreach(pending_tx.tx.rdata[beat]) begin
+      pending_tx.tx.rdata[beat] = '0;
+      lanes = scb_part_lanes(beat_addr, int'(line.tx.arsize));
+      for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
+        if(lanes[lane])
+          pending_tx.tx.rdata[beat][8*lane +: 8] = l3_cache[index][hit_way].data[scb_lane0_offset(beat_addr) + lane];
+      beat_addr = scb_next_addr(beat_addr, int'(line.tx.arsize));
+    end
+  end
+  else begin
+    // MISS: expected data from reference memory
+    ref_model_read(pending_tx.tx, s_idx);
+  end
+
+  pending_tx.master_id         = m_idx;
+  pending_tx.slave_id          = s_idx;
+  pending_tx.expected_l3_hit   = expected_l3_hit;
+  pending_tx.addr_request_time = $time;
+  pending_tx.prediction_made   = 1;
+  pending_tx.line_addr         = line.tx.araddr;
+  // A hit does not reach the slave
+  pending_tx.address_granted   = expected_l3_hit;
+
+  pending_read_txns[s_idx][line.tx.arid].push_back(pending_tx);
+endtask : line_read_request
+
+//=============================================================================
+// Task: line_read_data
+// Data of one line read : compared with the model, then added to the beat of the master
+//=============================================================================
+task axi4_scoreboard::line_read_data(int s_idx, scb_line_event_s ev);
+  axi4_fabric_line           line;
+  axi4_fabric_burst          burst;
+  pending_read_transaction_t pending_tx;
+  axi4_master_tx             act_tx;
+  bit [ID_WIDTH-1:0]         id;
+  bit [STROBE_WIDTH-1:0]     lanes;
+  int                        first_lane;     // lane 0 of the cache bus on the bus of the master
+  int                        m_idx, beat;
+
+  line = line_rd_active[s_idx];
+  if(line == null) begin
+    `uvm_error("LINE_R_UNEXPECTED", $sformatf("S[%0d] read data of the cache without a request", s_idx))
+    return;
+  end
+  burst      = line.burst;
+  m_idx      = burst.master;
+  id         = line.tx.arid[ID_WIDTH-1:0];
+  pending_tx = pending_read_txns[s_idx][id][0];
+  beat       = pending_tx.beats_compared;
+
+  if(!pending_tx.address_granted)
+    `uvm_error("RD_DATA_BEFORE_AR", $sformatf("M[%0d] S[%0d] RID=0x%0h read data of a miss before the slave got its address", m_idx, s_idx, ev.rid))
+  if(beat > int'(line.tx.arlen)) begin
+    `uvm_error("LINE_R_TOO_LONG", $sformatf("M[%0d] S[%0d] line=0x%0h more than %0d data beats", m_idx, s_idx, get_line_base_addr(line.tx.araddr), line.tx.arlen + 1))
+    return;
+  end
+
+  first_lane = (int'(burst.part_addr % AXI_DATA_BYTES) / LINE_BEAT_BYTES) * LINE_BEAT_BYTES;
+  act_tx = axi4_master_tx::type_id::create("act_tx");
+  $cast(act_tx.rid, int'(ev.rid[ID_WIDTH-1:0]));
+  $cast(act_tx.rresp, int'(ev.rresp));
+  act_tx.rlast    = ev.rlast;
+  act_tx.rdata    = new[1];
+  act_tx.rdata[0] = DATA_WIDTH'(ev.rdata) << (8*first_lane);
+
+  // For hits: compared with the cache line. For misses: with referenceData
+  axi4_read_data_comparison(pending_tx.tx, act_tx, m_idx, s_idx, pending_tx.expected_l3_hit, beat);
+
+  // Expected data of the master : this part goes to the lanes of its address
+  lanes = scb_part_lanes(burst.part_addr, int'(line.tx.arsize));
+  if(burst.rdata.size() == burst.rbeats_ready) begin
+    burst.rdata.push_back('0);
+    burst.rlanes.push_back('0);
+    burst.rresp.push_back(2'b01);
+  end
+  for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
+    if(lanes[lane])
+      burst.rdata[burst.rbeats_ready][8*lane +: 8] = pending_tx.tx.rdata[beat][8*lane +: 8];
+  burst.rlanes[burst.rbeats_ready] = burst.rlanes[burst.rbeats_ready] | lanes;
+  burst.rresp[burst.rbeats_ready]  = scb_merge_resp(burst.rresp[burst.rbeats_ready], ev.rresp);
+  burst.part_addr = scb_next_addr(burst.part_addr, int'(line.tx.arsize));
+  if(burst.part_addr % (1 << burst.tx.arsize) == 0)
+    burst.rbeats_ready++;
+
+  pending_tx.beats_compared++;
+  pending_read_txns[s_idx][id][0] = pending_tx;
+
+  if(ev.rlast) begin
+    // Hits never allocated an MSHR so nothing to release
+    if(!pending_tx.expected_l3_hit) begin
+      int mshr_idx;
+      mshr_idx = scb_find_existing_mshr(pending_tx.line_addr);
+      if(mshr_idx != -1 && scb_mshr[mshr_idx].valid && scb_mshr[mshr_idx].done)
+        scb_release_mshr(mshr_idx, 1);
+      else
+        `uvm_error("MSHR_RELEASE_FAIL", $sformatf("M[%0d] S[%0d] RID=0x%0h MSHR for line=0x%0h not found or not done at rlast", m_idx, s_idx, ev.rid, pending_tx.line_addr))
+    end
+    void'(pending_read_txns[s_idx][id].pop_front());
+    line_rd_active[s_idx] = null;
+    burst.lines_left--;
+  end
+endtask : line_read_data
 
 //=============================================================================
 // Task: monitor_arbitration
@@ -2052,39 +2627,37 @@ task axi4_scoreboard::run_phase(uvm_phase phase);
   fork
     monitor_arbitration();
   join_none
+
+  // Line requests, every lookup in the cache
+  fork
+    monitor_lines();
+  join_none
   
 //===========================================================================
 // WRITE ADDRESS PATH - Master Side
+// Queues the lines this burst has to look up. The lookups are checked in
+// line_write_request, when the cache accepts them.
 //===========================================================================
 
 foreach(axi4_master_write_address_analysis_fifo[i]) begin
   automatic int m_idx = i;
   fork
     forever begin
-      axi4_master_tx              m_write_addr_tx;
-      int                         s_idx;
-      pending_write_transaction_t pending_tx;
+      axi4_master_tx    m_write_addr_tx;
+      axi4_fabric_burst burst;
+      int               s_idx;
 
-      //=========================================================
-      // 1. RECEIVE AW FROM MASTER
-      //=========================================================
       axi4_master_write_address_analysis_fifo[m_idx].get(m_write_addr_tx);
 
       axi4_master_tx_awaddr_count[m_idx]++;
       total_master_tx_count++;
 
       `uvm_info("MSTR_WR_ADDR",
-        $sformatf("M[%0d] AWID=0x%0h AWADDR=0x%0h AWLEN=%0d AWCACHE=0x%0h",
-          m_idx,
-          m_write_addr_tx.awid,
-          m_write_addr_tx.awaddr,
-          m_write_addr_tx.awlen,
-          m_write_addr_tx.awcache),
+        $sformatf("M[%0d] AWID=0x%0h AWADDR=0x%0h AWLEN=%0d AWSIZE=%0d AWCACHE=0x%0h",
+          m_idx, m_write_addr_tx.awid, m_write_addr_tx.awaddr, m_write_addr_tx.awlen,
+          m_write_addr_tx.awsize, m_write_addr_tx.awcache),
         UVM_MEDIUM)
 
-      //=========================================================
-      // 2. DECODE TARGET SLAVE
-      //=========================================================
       s_idx = get_slave_index(m_write_addr_tx.awaddr);
 
       if(s_idx == -1) begin
@@ -2094,43 +2667,15 @@ foreach(axi4_master_write_address_analysis_fifo[i]) begin
         continue;
       end
 
-      //=========================================================
-      // 3. L3 CACHE LOOKUP — SINGLE CALL
-      //    HIT  → scb_wr_hit[s_idx] valid, owned by m_idx
-      //    MISS → MSHR allocated (is_write=1)
-      //    ref_model_write must NOT call this again.
-      //=========================================================
-      l3_handle_write_request(m_idx, m_write_addr_tx, s_idx);
+      burst        = new();
+      burst.tx     = m_write_addr_tx;
+      burst.master = m_idx;
+      burst.slave  = s_idx;
+      scb_split_burst(burst, 1);
 
-      //=========================================================
-      // 4. RESPONSE ORDER : same ID responses come back in AW order
-      //=========================================================
-      wr_resp_order[m_idx][int'(m_write_addr_tx.awid)].push_back(s_idx);
-
-      //=========================================================
-      // 5. PUSH PENDING TRANSACTION
-      //    Keyed by LOCAL awid — master monitor uses local IDs.
-      //    address_granted=1 immediately — master AW is the grant.
-      //=========================================================
-      $cast(pending_tx.tx, m_write_addr_tx.clone());
-
-      pending_tx.master_id           = m_idx;
-      pending_tx.slave_id            = s_idx;
-      pending_tx.address_granted     = 1;
-      pending_tx.write_data_complete = 0;
-      pending_tx.beats_received      = 0;
-
-      pending_write_txns[s_idx][m_idx][int'(m_write_addr_tx.awid)].push_back(pending_tx);
-
-      //=========================================================
-      // 6. PUSH TO PER-MASTER ORDERED AW QUEUE
-      //    Records (slave, awid) in arrival order.
-      //    WDATA path pops front to find the current transaction
-      //    without iterating all slaves/IDs.
-      //=========================================================
-      master_aw_queue[m_idx].push_back({32'(s_idx), 32'(int'(m_write_addr_tx.awid))});
-
-      `uvm_info("WR_PENDING", $sformatf("M[%0d]->S[%0d] AWID=0x%0h pushed pending depth=%0d aw_queue depth=%0d", m_idx, s_idx, m_write_addr_tx.awid, pending_write_txns[s_idx][m_idx][m_write_addr_tx.awid].size(), master_aw_queue[m_idx].size()), UVM_HIGH)
+      // Same ID responses come back in AW order, write data of a master in AW order
+      wr_resp_order[m_idx][int'(m_write_addr_tx.awid)].push_back(burst);
+      wr_data_order[m_idx].push_back(burst);
     end // forever
   join_none
 end
@@ -2223,88 +2768,45 @@ end
 
 //===========================================================================
 // WRITE DATA PATH - Master Side
+// Checks WLAST and queues the data each line request has to carry
 //===========================================================================
 
 foreach(axi4_master_write_data_analysis_fifo[i]) begin
   automatic int m_idx = i;
   fork
     forever begin
-      axi4_master_tx              m_write_data_tx;
-      pending_write_transaction_t pending_tx;
-      int                         s_idx;
-      int                         awid_int;
-      bit [ID_WIDTH-1:0]          awid;
+      axi4_master_tx    m_write_data_tx;
+      axi4_fabric_burst burst;
 
-      //=================================================================
-      // 1. RECEIVE W BEAT FROM MASTER
-      //=================================================================
       axi4_master_write_data_analysis_fifo[m_idx].get(m_write_data_tx);
       axi4_master_tx_wdata_count[m_idx]++;
 
       `uvm_info("MSTR_WR_DATA",$sformatf("M[%0d] WDATA[0]=0x%0h WSTRB=0x%0h WLAST=%0b", m_idx,m_write_data_tx.wdata[0],m_write_data_tx.wstrb[0],m_write_data_tx.wlast),UVM_HIGH)
 
-      //=================================================================
-      // 2. GET CURRENT PENDING TRANSACTION FROM AW QUEUE
-      //    master_aw_queue front always points to the oldest
-      //    unfinished AW for this master — no searching needed.
-      //=================================================================
-      if(master_aw_queue[m_idx].size() == 0) begin
-       `uvm_error("MSTR_WR_DATA_NO_AW", $sformatf("M[%0d] W beat received but master_aw_queue is empty. WDATA=0x%0h WLAST=%0b", m_idx, m_write_data_tx.wdata[0], m_write_data_tx.wlast))
+      // The oldest burst of this master without complete data
+      if(wr_data_order[m_idx].size() == 0) begin
+       `uvm_error("MSTR_WR_DATA_NO_AW", $sformatf("M[%0d] W beat received but no write is waiting for data. WDATA=0x%0h WLAST=%0b", m_idx, m_write_data_tx.wdata[0], m_write_data_tx.wlast))
         continue;
       end
+      burst = wr_data_order[m_idx][0];
+      burst.beats++;
 
-      s_idx    = int'(master_aw_queue[m_idx][0][63:32]); // slave index
-      awid_int = master_aw_queue[m_idx][0][31:0]; // local awid
-      awid = awid_int[ID_WIDTH-1:0];  // preserve full ID width
-
-      if(pending_write_txns[s_idx][m_idx][awid_int].size() == 0) begin
-        `uvm_error("MSTR_WR_DATA_NO_PENDING",$sformatf("M[%0d] S[%0d] AWID=0x%0h aw_queue points to empty pending_write_txns entry",m_idx, s_idx, awid))
-        continue;
-      end
-
-      pending_tx = pending_write_txns[s_idx][m_idx][awid_int][0];
-
-      //=================================================================
-      // 3. COUNT BEATS
-      //=================================================================
-      pending_tx.beats_received++;
-
-      `uvm_info("MSTR_WR_DATA_BEAT",$sformatf("M[%0d] S[%0d] AWID=0x%0h beat=%0d/%0d WDATA=0x%0h WSTRB=0x%0h",m_idx, s_idx, awid,pending_tx.beats_received,pending_tx.tx.awlen + 1,m_write_data_tx.wdata[0],m_write_data_tx.wstrb[0]),UVM_HIGH)
-
-      //=================================================================
-      // 4. CHECK WLAST TIMING
-      //=================================================================
       if(m_write_data_tx.wlast) begin
-        if(pending_tx.beats_received != (pending_tx.tx.awlen + 1)) begin
-          `uvm_error("MSTR_WLAST_EARLY", $sformatf("M[%0d] S[%0d] AWID=0x%0h WLAST at beat=%0d but AWLEN+1=%0d", m_idx, s_idx, awid, pending_tx.beats_received, pending_tx.tx.awlen + 1))
-        end
-      end else begin
-        if(pending_tx.beats_received > pending_tx.tx.awlen) begin
-          `uvm_error("MSTR_WLAST_LATE", $sformatf("M[%0d] S[%0d] AWID=0x%0h beat=%0d exceeded AWLEN=%0d no WLAST", m_idx, s_idx, awid, pending_tx.beats_received, pending_tx.tx.awlen))
-        end
-      end
-
-      l3_handle_write_data(m_idx, m_write_data_tx, s_idx);
-
-      //=================================================================
-      // 6. ON WLAST: MARK COMPLETE, POP AW QUEUE
-      //=================================================================
-      if(m_write_data_tx.wlast) begin
-
-        if(pending_tx.beats_received == (pending_tx.tx.awlen + 1))
+        if(burst.beats != (burst.tx.awlen + 1))
+          `uvm_error("MSTR_WLAST_EARLY", $sformatf("M[%0d] S[%0d] AWID=0x%0h WLAST at beat=%0d but AWLEN+1=%0d", m_idx, burst.slave, burst.tx.awid, burst.beats, burst.tx.awlen + 1))
+        else
           byte_data_cmp_verified_wlast_count++;
-
-        pending_tx.write_data_complete = 1;
-
-        `uvm_info("MSTR_WR_DATA_COMPLETE",$sformatf("M[%0d] S[%0d] AWID=0x%0h write data COMPLETE beats=%0d",m_idx, s_idx, awid,pending_tx.beats_received),UVM_MEDIUM)
-
-        // Pop front of AW queue — done with this transaction's data
-        void'(master_aw_queue[m_idx].pop_front());
       end
+      else if(burst.beats > burst.tx.awlen)
+        `uvm_error("MSTR_WLAST_LATE", $sformatf("M[%0d] S[%0d] AWID=0x%0h beat=%0d exceeded AWLEN=%0d no WLAST", m_idx, burst.slave, burst.tx.awid, burst.beats, burst.tx.awlen))
 
-      // Write updated struct back to queue
-      pending_write_txns[s_idx][m_idx][awid_int][0] = pending_tx;
+      scb_split_write_beat(burst, m_write_data_tx);
 
+      if(m_write_data_tx.wlast) begin
+        burst.data_done = 1;
+        void'(wr_data_order[m_idx].pop_front());
+        `uvm_info("MSTR_WR_DATA_COMPLETE",$sformatf("M[%0d] S[%0d] AWID=0x%0h write data COMPLETE beats=%0d",m_idx, burst.slave, burst.tx.awid,burst.beats),UVM_MEDIUM)
+      end
     end // forever
   join_none
 end
@@ -2372,7 +2874,9 @@ foreach(axi4_slave_write_data_analysis_fifo[i]) begin
         wb_base_addr = scb_mshr[wb_mshr_idx].wb_addr;
         
         beat_num  = wb_beat_tracker[s_idx];
-        beat_base = longint'(wb_base_addr) + beat_num * AXI_DATA_BYTES;
+        // Address of byte lane 0 of this beat
+        beat_base = longint'(wb_base_addr) + beat_num * LINE_BEAT_BYTES;
+        beat_base = beat_base - beat_base % AXI_DATA_BYTES;
 
         $display("[SCB_WB_DATA_BEAT] time=%0t S[%0d] MSHR[%0d] beat=%0d beat_base=0x%0h wdata=0x%0h wstrb=0x%0h",$time, s_idx, wb_mshr_idx, beat_num, beat_base,s_write_data_tx.wdata[0], s_write_data_tx.wstrb[0]);
 
@@ -2382,6 +2886,10 @@ foreach(axi4_slave_write_data_analysis_fifo[i]) begin
         //    at MSHR allocation time.
         //=============================================================
         for(int lane = 0; lane < AXI_DATA_BYTES; lane++) begin
+          // A write back sends every byte of the line and nothing else
+          if(s_write_data_tx.wstrb[0][lane] !=
+             (get_line_base_addr(ADDRESS_WIDTH'(beat_base + lane)) == wb_base_addr))
+            `uvm_error("WB_STRB_MISMATCH", $sformatf("S[%0d] MSHR[%0d] beat=%0d addr=0x%0h lane=%0d WSTRB=%0b, line=0x%0h", s_idx, wb_mshr_idx, beat_num, beat_base + lane, lane, s_write_data_tx.wstrb[0][lane], wb_base_addr))
           if(s_write_data_tx.wstrb[0][lane]) begin
             longint byte_addr     = beat_base + lane;
             byte    expected_byte;
@@ -2431,126 +2939,54 @@ end
 
 //===========================================================================
 // WRITE RESPONSE PATH - Master Side
+// One response for the burst, after every line it needs was looked up and written
 //===========================================================================
-
-
 
 foreach(axi4_master_write_response_analysis_fifo[i]) begin
   automatic int m_idx = i;
   fork
     forever begin
-      axi4_master_tx              m_write_resp_tx;
-      pending_write_transaction_t pending_tx;
-      int                         mshr_idx;
-      int                         s_idx;
-
-
+      axi4_master_tx    m_write_resp_tx;
+      axi4_fabric_burst burst;
 
       axi4_master_write_response_analysis_fifo[m_idx].get(m_write_resp_tx);
       axi4_master_tx_bresp_count[m_idx]++;
       total_master_tx_count++;
-
-
 
       `uvm_info("MSTR_WR_RESP",
         $sformatf("M[%0d] BID=0x%0h BRESP=0x%0h",
                   m_idx, m_write_resp_tx.bid, m_write_resp_tx.bresp),
         UVM_MEDIUM)
 
-
-
-      mshr_idx = -1;
-      s_idx    = -1;
-
-
-
-      //=================================================================
-      // 1. Slave of the oldest outstanding write with this BID
-      //=================================================================
-      begin : FIND_SLAVE
-        if(wr_resp_order[m_idx].exists(int'(m_write_resp_tx.bid)) &&
-           wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].size() > 0)
-          s_idx = wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].pop_front();
-      end : FIND_SLAVE
-
-
-
-      if(s_idx == -1) begin
+      // The oldest outstanding write with this BID
+      if(!wr_resp_order[m_idx].exists(int'(m_write_resp_tx.bid)) ||
+         wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].size() == 0) begin
         `uvm_error("MSTR_BRESP_NO_SLAVE",
           $sformatf("M[%0d] BID=0x%0h cannot find pending master transaction",
                     m_idx, m_write_resp_tx.bid))
         continue;
       end
+      burst = wr_resp_order[m_idx][int'(m_write_resp_tx.bid)].pop_front();
 
-
-
-      //=================================================================
-      // 2. Pop the pending transaction
-      //=================================================================
-      pending_tx = pending_write_txns[s_idx][m_idx][int'(m_write_resp_tx.bid)].pop_front();
-
-
-      if(!pending_tx.write_data_complete) begin
+      if(!burst.data_done) begin
         `uvm_error("BRESP_BEFORE_WLAST",
           $sformatf("M[%0d] S[%0d] BID=0x%0h BRESP received before WLAST",
-                    m_idx, s_idx, m_write_resp_tx.bid))
+                    m_idx, burst.slave, m_write_resp_tx.bid))
       end
 
-
-
-      //=================================================================
-      // 4. WRITE HIT vs WRITE MISS detection & MSHR Release
-      //=================================================================
-      mshr_idx = scb_find_existing_mshr(pending_tx.tx.awaddr);
-
-
-
-      if(mshr_idx != -1          &&
-         scb_mshr[mshr_idx].valid    &&
-         scb_mshr[mshr_idx].is_write &&
-         scb_mshr[mshr_idx].master == m_idx) begin
-
-
-
-        //-------------------------------------------------------------
-        // WRITE MISS COMPLETION
-        //-------------------------------------------------------------
-        if(scb_mshr[mshr_idx].needs_writeback && !scb_mshr[mshr_idx].wb_done) begin
-          `uvm_error("MASTER_BRESP_BEFORE_WB_DONE", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: master BRESP before writeback BRESP completed", m_idx, s_idx, m_write_resp_tx.bid, mshr_idx))
-        end
-
-        if(!scb_mshr[mshr_idx].done) begin
-          `uvm_error("MASTER_BRESP_BEFORE_REFILL",
-            $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: master BRESP before refill complete",
-                      m_idx, s_idx, m_write_resp_tx.bid, mshr_idx))
-        end
-
-        // The response of a forwarded write is the response of the slave
-        if(scb_mshr[mshr_idx].fwd && scb_mshr[mshr_idx].resp_code != m_write_resp_tx.bresp) begin
-          `uvm_error("FWD_BRESP_MISMATCH", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d]: master BRESP=0x%0h but slave answered 0x%0h", m_idx, s_idx, m_write_resp_tx.bid, mshr_idx, m_write_resp_tx.bresp, scb_mshr[mshr_idx].resp_code))
-        end
-
-        // Store BRESP code — scb_release_mshr uses it for LRU update
-        scb_mshr[mshr_idx].resp_code = m_write_resp_tx.bresp;
-
-        // Release MSHR: applies buffered wdata, sets L3_DIRTY, updates LRU
-        scb_release_mshr(mshr_idx, 1 /*resp_accepted*/);
-
-        `uvm_info("WR_MISS_COMPLETE", $sformatf("M[%0d] S[%0d] BID=0x%0h MSHR[%0d] released — write-miss cycle complete BRESP=0x%0h", m_idx, s_idx, m_write_resp_tx.bid, mshr_idx, m_write_resp_tx.bresp), UVM_MEDIUM)
-
-
-      end else begin
-        //-------------------------------------------------------------
-        // WRITE HIT COMPLETION
-        // No MSHR exists. Data was already merged in Master W channel.
-        //-------------------------------------------------------------
-        if(m_write_resp_tx.bresp != 2'b00) begin
-          `uvm_error("HIT_BRESP_NOT_OKAY",
-            $sformatf("M[%0d] S[%0d] BID=0x%0h write-hit BRESP=0x%0h expected OKAY",
-                      m_idx, s_idx, m_write_resp_tx.bid, m_write_resp_tx.bresp))
-        end
-        `uvm_info("WR_HIT_COMPLETE",$sformatf("M[%0d] S[%0d] BID=0x%0h write-hit complete BRESP=0x%0h", m_idx, s_idx, m_write_resp_tx.bid, m_write_resp_tx.bresp), UVM_MEDIUM)
+      if(burst.lines_left != 0) begin
+        `uvm_error("MASTER_BRESP_BEFORE_LINES",
+          $sformatf("M[%0d] S[%0d] BID=0x%0h AWADDR=0x%0h: master BRESP but %0d of its cache lines were not written",
+                    m_idx, burst.slave, m_write_resp_tx.bid, burst.tx.awaddr, burst.lines_left))
       end
+      else if(burst.resp != m_write_resp_tx.bresp) begin
+        byte_data_cmp_failed_bresp_count++;
+        `uvm_error("MASTER_BRESP_MISMATCH",
+          $sformatf("M[%0d] S[%0d] BID=0x%0h AWADDR=0x%0h: BRESP=0x%0h but the lines answered 0x%0h",
+                    m_idx, burst.slave, m_write_resp_tx.bid, burst.tx.awaddr, m_write_resp_tx.bresp, burst.resp))
+      end
+      else
+        byte_data_cmp_verified_bresp_count++;
     end // forever
   join_none
 end
@@ -2654,15 +3090,16 @@ end
   
 //===========================================================================
 // READ ADDRESS PATH - Master Side
+// Queues the lines this burst has to look up. The lookups are checked in
+// line_read_request, when the cache accepts them.
 //===========================================================================
 foreach(axi4_master_read_address_analysis_fifo[i]) begin
   automatic int m_idx = i;
   fork
     forever begin
-      axi4_master_tx             m_read_addr_tx;
-      int                        s_idx;
-      pending_read_transaction_t pending_tx;
-      bit                        expected_l3_hit;
+      axi4_master_tx    m_read_addr_tx;
+      axi4_fabric_burst burst;
+      int               s_idx;
 
       axi4_master_read_address_analysis_fifo[m_idx].get(m_read_addr_tx);
       axi4_master_tx_araddr_count[m_idx]++;
@@ -2676,87 +3113,14 @@ foreach(axi4_master_read_address_analysis_fifo[i]) begin
         continue;
       end
 
-      // L3 lookup — sets expected_l3_hit, allocates MSHR on miss
-      l3_handle_read_request(m_idx, m_read_addr_tx, expected_l3_hit);
+      burst        = new();
+      burst.tx     = m_read_addr_tx;
+      burst.master = m_idx;
+      burst.slave  = s_idx;
+      scb_split_burst(burst, 0);
 
       // Same ID read data comes back in AR order
-      rd_resp_order[m_idx][int'(m_read_addr_tx.arid)].push_back(s_idx);
-
-      $cast(pending_tx.tx, m_read_addr_tx.clone());
-
-      if(expected_l3_hit) begin
-
-        bit [L3_TAG_BITS-1:0]    tag;
-        bit [L3_INDEX_BITS-1:0]  index;
-        bit [L3_OFFSET_BITS-1:0] offset;
-        int                      hit_way;
-        int                      bytes_per_beat;
-        longint                  temp_addr;
-
-        l3_cache_decode_address(m_read_addr_tx.araddr, tag, index, offset);
-
-        // Find the way — same logic as comparison task
-        hit_way = -1;
-        for(int w = 0; w < L3_CACHE_ASSOCIATIVITY; w++) begin
-          if(l3_cache[index][w].valid                &&
-             l3_cache[index][w].tag   == tag         &&
-             l3_cache[index][w].state != L3_INVALID  &&
-             l3_cache[index][w].state != L3_FILLING) begin
-            hit_way = w;
-            break;
-          end
-        end
-
-        if(hit_way == -1) begin
-          `uvm_error("L3_HIT_WAY_MISSING", $sformatf("M[%0d] Expected HIT but way not found at AR time Addr=0x%0h", m_idx, m_read_addr_tx.araddr))
-        end else begin
-
-          bytes_per_beat = 1 << m_read_addr_tx.arsize;
-          temp_addr      = m_read_addr_tx.araddr;
-
-          pending_tx.tx.rdata = new[m_read_addr_tx.arlen + 1];
-
-          foreach(pending_tx.tx.rdata[beat]) begin
-            pending_tx.tx.rdata[beat] = '0;
-            for(int byte_idx = 0; byte_idx < bytes_per_beat; byte_idx++) begin
-              int line_offset = int'(temp_addr) % L3_CACHE_LINE_SIZE_BYTES;
-              int lane        = int'(temp_addr) % (DATA_WIDTH/8);
-              // data[] is flat byte array — index directly by line_offset
-              pending_tx.tx.rdata[beat][8*lane +: 8] =
-                l3_cache[index][hit_way].data[line_offset];
-              temp_addr++;
-            end
-          end
-        end
-
-      end else begin
-        // MISS: expected data from reference memory
-        ref_model_read(pending_tx.tx, s_idx);
-      end
-
-      pending_tx.master_id         = m_idx;
-      pending_tx.slave_id          = s_idx;
-      pending_tx.expected_l3_hit   = expected_l3_hit;
-      pending_tx.addr_request_time = $time;
-      pending_tx.prediction_made   = 1;
-      pending_tx.line_addr = m_read_addr_tx.araddr;
-
-      if(expected_l3_hit) begin
-        pending_tx.address_granted = 1;
-      end else begin
-        pending_tx.address_granted = 0;
-      end
-
-      pending_read_txns[s_idx][m_read_addr_tx.arid].push_back(pending_tx);
-
-      // For hits: trigger grant event here since slave AR path is bypassed
-      if(expected_l3_hit) begin
-        ->slave_read_addr_granted[s_idx];
-        `uvm_info("RD_HIT_GRANTED", $sformatf("M[%0d] S[%0d] ARID=0x%0h HIT — address_granted set immediately, no slave AR expected", m_idx, s_idx, m_read_addr_tx.arid), UVM_MEDIUM)
-      end
-
-      `uvm_info("RD_PENDING", $sformatf("M[%0d]->S[%0d] ARID=0x%0h queued (depth=%0d) L3_HIT=%0b address_granted=%0b", m_idx, s_idx, m_read_addr_tx.arid, pending_read_txns[s_idx][m_read_addr_tx.arid].size(), expected_l3_hit, pending_tx.address_granted), UVM_HIGH)
-
+      rd_resp_order[m_idx][int'(m_read_addr_tx.arid)].push_back(burst);
     end
   join_none
 end
@@ -2812,7 +3176,6 @@ end
 
           pending_tx.address_granted = 1;
           pending_read_txns[s_idx][s_read_addr_tx.arid][0] = pending_tx;
-          ->slave_read_addr_granted[s_idx];
 
           `uvm_info("RD_ADDR_GRANTED",
                    $sformatf("S[%0d] M[%0d] ARID=0x%0h address granted",
@@ -2886,16 +3249,16 @@ end
   join_none
 end
  //===========================================================================
- // READ DATA PATH - Master Side     
+ // READ DATA PATH - Master Side
+ // Compares each beat with the data of all the lines it covers
  //===========================================================================
   foreach(axi4_master_read_data_analysis_fifo[i]) begin
   automatic int m_idx = i;
   fork
     forever begin
-      axi4_master_tx             m_read_data_tx;
-      pending_read_transaction_t pending_tx;
-      int                        s_idx;
-      bit                        found;
+      axi4_master_tx    m_read_data_tx;
+      axi4_fabric_burst burst;
+      int               beat;
 
       axi4_master_read_data_analysis_fifo[m_idx].get(m_read_data_tx);
       axi4_master_tx_rdata_count[m_idx]++;
@@ -2903,111 +3266,61 @@ end
 
       `uvm_info("MSTR_RD_DATA",
         $sformatf("M[%0d] RID=0x%0h RDATA[0]=0x%0h RLAST=%0b RRESP=%0s",
-                  m_idx, m_read_data_tx.arid, m_read_data_tx.rdata[0],
+                  m_idx, m_read_data_tx.rid, m_read_data_tx.rdata[0],
                   m_read_data_tx.rlast, m_read_data_tx.rresp.name()),
         UVM_MEDIUM)
 
-      // Slave of the oldest outstanding read with this RID
-      s_idx = -1;
-      if(rd_resp_order[m_idx].exists(int'(m_read_data_tx.rid)) &&
-         rd_resp_order[m_idx][int'(m_read_data_tx.rid)].size() > 0)
-        s_idx = rd_resp_order[m_idx][int'(m_read_data_tx.rid)][0];
-
-      if(s_idx == -1) begin
+      // The oldest outstanding read with this RID
+      if(!rd_resp_order[m_idx].exists(int'(m_read_data_tx.rid)) ||
+         rd_resp_order[m_idx][int'(m_read_data_tx.rid)].size() == 0) begin
         `uvm_error("RD_DATA_NO_SLAVE",
-          $sformatf("M[%0d] RID=0x%0h cannot find slave for this transaction",
-                    m_idx, m_read_data_tx.arid))
+          $sformatf("M[%0d] RID=0x%0h cannot find a read for this data",
+                    m_idx, m_read_data_tx.rid))
         continue;
       end
+      burst = rd_resp_order[m_idx][int'(m_read_data_tx.rid)][0];
+      beat  = burst.beats;
+      burst.beats++;
 
-      // Wait for address grant on first beat only
-      // For subsequent beats the grant is already set from the first beat
-      if(!pending_read_txns[s_idx][m_read_data_tx.rid][0].address_granted) begin
-        @(slave_read_addr_granted[s_idx]);
+      if(burst.rbeats_ready <= beat) begin
+        byte_data_cmp_failed_rdata_count++;
+        `uvm_error("MASTER_RDATA_BEFORE_LINES",
+          $sformatf("M[%0d] S[%0d] RID=0x%0h ARADDR=0x%0h beat=%0d: read data before every line of this beat was read",
+                    m_idx, burst.slave, m_read_data_tx.rid, burst.tx.araddr, beat))
       end
-
-      found = 0;
-
-      if(pending_read_txns[s_idx].exists(m_read_data_tx.rid) &&
-         pending_read_txns[s_idx][m_read_data_tx.rid].size() > 0) begin
-
-        if(pending_read_txns[s_idx][m_read_data_tx.rid][0].address_granted) begin
-
-          // PEEK at [0] — do NOT pop yet, transaction stays in queue
-          // until rlast because subsequent beats need to match against it
-          pending_tx = pending_read_txns[s_idx][m_read_data_tx.rid][0];
-
-          if(pending_tx.master_id != m_idx) begin
-            `uvm_error("RD_MASTER_MISMATCH",
-              $sformatf("S[%0d] RID=0x%0h expected M[%0d] got M[%0d]",
-                        s_idx, m_read_data_tx.arid,
-                        pending_tx.master_id, m_idx))
+      else begin
+        for(int lane = 0; lane < AXI_DATA_BYTES; lane++)
+          if(burst.rlanes[beat][lane] &&
+             m_read_data_tx.rdata[0][8*lane +: 8] !== burst.rdata[beat][8*lane +: 8]) begin
+            byte_data_cmp_failed_rdata_count++;
+            `uvm_error("MASTER_RDATA_MISMATCH",
+              $sformatf("M[%0d] S[%0d] RID=0x%0h ARADDR=0x%0h beat=%0d lane=%0d Expected=0x%0h Got=0x%0h",
+                        m_idx, burst.slave, m_read_data_tx.rid, burst.tx.araddr, beat, lane,
+                        burst.rdata[beat][8*lane +: 8], m_read_data_tx.rdata[0][8*lane +: 8]))
           end
-
-          // Compare this beat's data against expected
-          // For hits: pending_tx.tx.rdata[] filled from cache at AR time
-          // For misses: pending_tx.tx.rdata[] filled from referenceData at AR time
-          axi4_read_data_comparison(
-            pending_tx.tx,
-            m_read_data_tx,
-            m_idx,
-            s_idx,
-            pending_tx.expected_l3_hit,
-            pending_tx.beats_compared
-          );
-          pending_tx.beats_compared++;
-          pending_read_txns[s_idx][m_read_data_tx.rid][0] = pending_tx;
-          // On last beat: release MSHR and pop the pending transaction
-          if(m_read_data_tx.rlast) begin
-
-            // Release MSHR for misses only
-            // Hits never allocated an MSHR so nothing to release
-            if(!pending_tx.expected_l3_hit) begin
-              int mshr_idx;
-              mshr_idx = scb_find_existing_mshr(pending_tx.line_addr);
-
-              if(mshr_idx != -1          &&
-                 scb_mshr[mshr_idx].valid &&
-                 scb_mshr[mshr_idx].done) begin
-
-                scb_release_mshr(mshr_idx, 1);
-
-                `uvm_info("MSHR_RELEASED", $sformatf("M[%0d] S[%0d] MSHR[%0d] released after master rlast confirmed line=0x%0h", m_idx, s_idx, mshr_idx, pending_tx.line_addr), UVM_MEDIUM)
-
-              end else begin
-               `uvm_error("MSHR_RELEASE_FAIL", $sformatf("M[%0d] S[%0d] RID=0x%0h MSHR for line=0x%0h not found or not done at rlast", m_idx, s_idx, m_read_data_tx.arid, pending_tx.line_addr))
-              end
-            end
-
-            // NOW pop — transaction fully complete
-            void'(pending_read_txns[s_idx][m_read_data_tx.rid].pop_front());
-            void'(rd_resp_order[m_idx][int'(m_read_data_tx.rid)].pop_front());
-
-            byte_data_cmp_verified_rlast_count++;
-
-            `uvm_info("RD_COMPLETE",
-              $sformatf("S[%0d] M[%0d] RID=0x%0h complete L3_HIT=%0b",
-                        s_idx, m_idx, m_read_data_tx.arid,
-                        pending_tx.expected_l3_hit),
-              UVM_MEDIUM)
-
-          end
-
-          found = 1;
-
-        end else begin
-          `uvm_error("RD_DATA_BEFORE_AR",
-            $sformatf("M[%0d] S[%0d] RID=0x%0h read data before AR granted",
-                      m_idx, s_idx, m_read_data_tx.arid))
+        if(m_read_data_tx.rresp != burst.rresp[beat]) begin
+          byte_data_cmp_failed_rresp_count++;
+          `uvm_error("MASTER_RRESP_MISMATCH",
+            $sformatf("M[%0d] S[%0d] RID=0x%0h ARADDR=0x%0h beat=%0d: RRESP=0x%0h but the lines answered 0x%0h",
+                      m_idx, burst.slave, m_read_data_tx.rid, burst.tx.araddr, beat, m_read_data_tx.rresp, burst.rresp[beat]))
         end
       end
 
-      if(!found) begin
-        `uvm_error("RD_DATA_NO_MATCH",
-          $sformatf("M[%0d] RID=0x%0h S[%0d] no granted pending transaction",
-                    m_idx, m_read_data_tx.arid, s_idx))
+      if(m_read_data_tx.rlast != (beat == int'(burst.tx.arlen))) begin
+        byte_data_cmp_failed_rlast_count++;
+        `uvm_error("MASTER_RLAST_MISMATCH",
+          $sformatf("M[%0d] S[%0d] RID=0x%0h ARADDR=0x%0h: RLAST=%0b at beat=%0d ARLEN=%0d",
+                    m_idx, burst.slave, m_read_data_tx.rid, burst.tx.araddr, m_read_data_tx.rlast, beat, burst.tx.arlen))
       end
 
+      if(m_read_data_tx.rlast) begin
+        void'(rd_resp_order[m_idx][int'(m_read_data_tx.rid)].pop_front());
+        byte_data_cmp_verified_rlast_count++;
+        `uvm_info("RD_COMPLETE",
+          $sformatf("S[%0d] M[%0d] RID=0x%0h ARADDR=0x%0h complete, %0d beats",
+                    burst.slave, m_idx, m_read_data_tx.rid, burst.tx.araddr, burst.beats),
+          UVM_MEDIUM)
+      end
     end // forever
   join_none
 end
@@ -3221,7 +3534,7 @@ task axi4_scoreboard::axi4_write_address_comparison(
     int expected_size;
     int full_bus_size;
 
-    full_bus_size = $clog2(DATA_WIDTH / 8);  // e.g. 3 for 64-bit bus
+    full_bus_size = LINE_BEAT_SIZE;  // e.g. 3 for 64-bit bus, at most one line
 
     if(axi_line_access(exp_tx.awcache, 0))
       expected_size = full_bus_size;
@@ -3432,16 +3745,14 @@ task axi4_scoreboard::axi4_write_data_comparison(
 endtask : axi4_write_data_comparison
 
 function void axi4_scoreboard::apply_write_merge(
-    input  int                       line_word,
+    input  int                       line_base,
     input  logic [DATA_WIDTH-1:0]    wdata,
     input  logic [STROBE_WIDTH-1:0]  wstrb,
     input  int                       set,
     input  int                       way);
-  int base_byte;
-  base_byte = line_word * AXI_DATA_BYTES;  // localparam accessible here
   for(int b = 0; b < STROBE_WIDTH; b++) begin
     if(wstrb[b])
-      l3_cache[set][way].data[base_byte + b] = wdata[b*8 +: 8];
+      l3_cache[set][way].data[line_base + b] = wdata[b*8 +: 8];
   end
 endfunction
 
@@ -3619,7 +3930,7 @@ end
     int expected_size;
     int full_bus_size;
 
-    full_bus_size = $clog2(DATA_WIDTH / 8);
+    full_bus_size = LINE_BEAT_SIZE;
     expected_size = (axi_line_access(exp_tx.arcache, 1)) ? full_bus_size
                                                          : exp_tx.arsize;
 
